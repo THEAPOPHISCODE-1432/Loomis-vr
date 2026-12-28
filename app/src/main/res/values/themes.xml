@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.Loomis" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowSplashScreenBackground">@android:color/black</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">always</item>
+        <item name="android:colorAccent">#FFFFFF</item>
+        <item name="android:fontFamily">@font/inter</item>
+    </style>
+</resources>
