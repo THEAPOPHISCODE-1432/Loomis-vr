@@ -5,10 +5,6 @@
   </picture>
 </p>
 
-<p align="center">
-  <img src="assets/readme/hero.svg" alt="Loomis: Cardboard VR, spatial screen." width="100%">
-</p>
-
 Slide your phone into the simplest VR headset you can find, cardboard or plastic. **Loomis** turns the Android apps on your phone into 3D windows floating in your room. Grab them with your hand, resize them, push them far away. If you like, the room fades out and a lake view appears in its place.
 
 No extra hardware: head tracking, hand tracking and the view of the real world all come from the phone's own camera.
@@ -32,6 +28,12 @@ No extra hardware: head tracking, hand tracking and the view of the real world a
 ## Screenshots
 
 <p align="center">
+  <img src="assets/readme/vr-apps-grid.jpg" alt="Your Android apps floating as icons in VR over a sunset beach environment, with the status pill on top and the tab bar on the left" width="100%">
+  <br>
+  <sub>Your apps in VR, over the sunset beach environment.</sub>
+</p>
+
+<p align="center">
   <img src="assets/readme/pc-stream-beach.jpg" alt="The PC screen as a floating window over a beach environment, showing the Windows desktop with Loomis Stream sharing live" width="100%">
   <br>
   <sub>Your PC screen floating next to you, over a beach environment.</sub>
@@ -42,17 +44,6 @@ No extra hardware: head tracking, hand tracking and the view of the real world a
   <br>
   <sub>The PC screen tab: type the address shown in Loomis Stream on the PC, then open the window.</sub>
 </p>
-
-<details>
-<summary><b>More screenshots</b> (frames from the demo video, recorded through the headset)</summary>
-<p align="center">
-  <img src="assets/readme/demo-apps.jpg" alt="Android apps floating in the room as a grid, with the hand pointer" width="49%">
-  <img src="assets/readme/demo-window.jpg" alt="An app window floating above the desk, with the hand pointer and the window toolbar" width="49%">
-  <br>
-  <img src="assets/readme/demo-lake.jpg" alt="Lake environment with an app window and the wrist menu" width="49%">
-  <img src="assets/readme/demo-windows.jpg" alt="Two app windows side by side in the room, one moved with the hand" width="49%">
-</p>
-</details>
 
 ## Gestures
 
@@ -68,14 +59,6 @@ No controller needed. The camera sees your hand; your fingertips show up as blue
 | <img src="assets/readme/g-gaze.svg" width="56" alt=""> | **Look at something and wait** *(optional)* | Selects by gaze; clicks when the ring fills. Turn it on in Settings. |
 
 If your hand isn't visible, the headset button or the volume keys work too: **volume up** selects, **volume down** returns to the home view, the **back gesture** exits. Bluetooth controllers and mice also work.
-
-## How it works
-
-- **ARCore** scans the room: it provides head position (6 degrees of freedom), walls, floor and the camera image. That is what keeps windows fixed in the room while you walk around them.
-- **MediaPipe**'s hand tracking model finds your fingertips in the same camera image and detects the pinch.
-- **Shizuku** lets apps open on virtual displays and forwards touches to them. Loomis only touches the displays it created itself; it never touches packages, files or system settings.
-- **OpenGL ES** renders a separate image for each eye and corrects for lens distortion.
-- **Video environments** are decoded by the phone's own hardware H.264 decoder (the same kind the PC screen uses) into a 2048×1024 equirectangular texture that the sky shader samples exactly like a photo panorama. They are stored in the APK uncompressed, so playback starts straight from the app with no unpacking or copying.
 
 ## Room memory (scan once, save for next time)
 
@@ -117,8 +100,6 @@ Your PC's screen appears as a floating window in VR. The phone connects to the P
 **Screen capture:** the app grabs the screen on the graphics card (Windows Desktop Duplication, the ffmpeg `ddagrab` input), so the processor stays free for other work, and falls back by itself to the older GDI capture (`gdigrab`) only on PCs where GPU capture cannot start (for example an old graphics driver or a remote desktop session). The difference is large on slower PCs: on the test PC (Core i5-6500, Radeon RX 550) `gdigrab` delivered only 32–39 fps at 1080p with every encoder, which made the whole desktop laggy and the VR picture judder, while the GPU capture path held a steady 60 fps with every encoder at about 0.65 of one CPU core. When the fallback is used, Activity says so in one line ("GPU screen capture could not start on this PC (...); using the compatible capture method instead.") and later connections go straight to the compatible capture for the rest of the session. Activity also names the capture and encoder every stream starts with, for example "Starting capture: 1920x1080 @ 60 fps, 10M average / 16M peak (Intel Quick Sync, GPU capture)."
 
 **Light and dark:** the window follows the Windows app theme (Settings → Personalization → Colors). It opens in light or dark mode to match Windows and switches by itself, with a short fade, when Windows changes theme. Screenshots of both are in `pc/preview/`.
-
-**Rebuilding the app:** the source is in `pc/loomisstream-src/` (C#). Run `powershell -NoProfile -ExecutionPolicy Bypass -File pc\loomisstream-src\build.ps1`; it needs the .NET SDK (for the C# compiler), the .NET Framework 4.7.2 targeting pack, a Gyan ffmpeg build and the Android SDK platform-tools (or pass `-Ffmpeg` and `-PlatformTools`).
 
 **What is packed inside:** ffmpeg (the Gyan "full" build, licensed under the GPL v3; https://ffmpeg.org) and adb, AdbWinApi.dll and AdbWinUsbApi.dll from Google's Android SDK Platform Tools (Apache License 2.0). If you give the exe to someone else, ffmpeg's GPL v3 licence applies to the bundle too: pass it on together with its licence and a way to get its source (https://ffmpeg.org/download.html).
 
@@ -211,13 +192,11 @@ How it keeps latency low and the picture smooth: `start-pc-stream.bat` captures 
 
 ## Setup
 
-1. Build: `./gradlew :app:assembleRelease` → `app/build/outputs/apk/release/app-release.apk`
-   - To sign with your own key, copy `keystore.properties.example` to `keystore.properties` and fill it in. Without it the build is signed with the local debug key, which is fine for your own phone but not for distribution.
-   - An APK signed with a different key than the installed Loomis app cannot be installed over it ("App not installed"). Sign with the same key, or uninstall the old app first; uninstalling resets its settings and the Shizuku permission. The package name is `com.loomis.stream`, so this build installs alongside the earlier release instead of replacing it; remove the old app once you are happy with Loomis.
+1. Download `Loomis-1.0.apk` from [Releases](../../releases/latest) and install it on the phone (allow "Install unknown apps" when asked).
 2. Install [Shizuku](https://play.google.com/store/apps/details?id=moe.shizuku.privileged.api) on the phone and start it via wireless debugging (needed again after every reboot).
 3. On Xiaomi / HyperOS: Developer options → **USB debugging (Security settings)** must be on, otherwise windows can't receive touches.
 
-Requirements: Android 13+, a phone with ARCore support, and any VR headset that fits the phone. For the PC screen, a Windows PC with ffmpeg, on the same Wi-Fi or linked by USB cable (the USB script also needs adb and USB debugging; the GPU script also needs an AMD graphics card, RX 500 series or newer; the CPU scripts work on any PC) and a phone with a hardware H.264 decoder, which virtually all Android 13+ phones have.
+Requirements: Android 13+, a phone with ARCore support, and any VR headset that fits the phone. For the PC screen, a Windows PC on the same Wi-Fi or linked by USB cable. The PC companion (`LoomisStream.exe`) is in the same release.
 
 ## Limitations
 
