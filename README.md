@@ -13,10 +13,12 @@ Slide your phone into the simplest VR headset you can find, cardboard or plastic
 
 No extra hardware: head tracking, hand tracking and the view of the real world all come from the phone's own camera.
 
+**What you need:** an Android 13+ phone, a cardboard-style headset, and the free [Shizuku](https://play.google.com/store/apps/details?id=moe.shizuku.privileged.api) app (no root; start it once via wireless debugging, and again after each reboot) to open apps as windows inside VR. Without Shizuku, VR, hand tracking, the environments and the PC screen still work; only other apps as windows need it. Room scanning also needs Google Play Services for AR (ARCore).
+
+<!-- Demo video: in the GitHub README editor, put the cursor on the blank line below and drag loomis-demo.mp4 into the editor. -->
+
 <p align="center">
-  <img src="assets/readme/teaser.webp" alt="Loomis demo: app launcher, moving windows, cinema mode and switching to the lake environment from the wrist menu" width="100%">
-  <br>
-  <sub>Recorded through the headset, left eye.</sub>
+  <sub>Demo video (sound on).</sub>
 </p>
 
 ## What you can do
@@ -26,6 +28,31 @@ No extra hardware: head tracking, hand tracking and the view of the real world a
 - **Your room or a landscape:** With the camera view you stay in your own room. Pick one of 13 environments in the Environments tab: the generated Lake, Moon and Dunes landscapes, 360° photo panoramas of a forest, a sunny meadow, sunset sea rocks, a snowy night and an open sky, or five looping 360° videos with sound: a waterfall in a cave (Crystal falls), the view from Tower Bridge in London, a park pond, a pebbly beach and a temple courtyard (Doi Suthep). The videos are bundled inside the app, so they play without internet or storage permission; the sound comes from the phone's speakers while the video is on screen (change the volume with the phone's volume keys). A video stops when you pick another environment or leave VR, and starts again from the beginning when you pick it. With the camera view, the environment blend slowly turns the room into the lake, moon or dune landscape.
 - **Cinema mode:** The window becomes a giant screen in front of you and the surroundings go dark. This works for app windows and the PC screen alike.
 - **Room memory:** Scan your room once; Loomis saves the walls and finds them again the next time, so you don't have to scan every time (see Room memory below).
+
+## Screenshots
+
+<p align="center">
+  <img src="assets/readme/pc-stream-beach.jpg" alt="The PC screen as a floating window over a beach environment, showing the Windows desktop with Loomis Stream sharing live" width="100%">
+  <br>
+  <sub>Your PC screen floating next to you, over a beach environment.</sub>
+</p>
+
+<p align="center">
+  <img src="assets/readme/pc-tab-sunset.jpg" alt="The PC screen tab in VR: the PC address, the Open PC screen button and the auto-open switch, over a sunset beach" width="100%">
+  <br>
+  <sub>The PC screen tab: type the address shown in Loomis Stream on the PC, then open the window.</sub>
+</p>
+
+<details>
+<summary><b>More screenshots</b> (frames from the demo video, recorded through the headset)</summary>
+<p align="center">
+  <img src="assets/readme/demo-apps.jpg" alt="Android apps floating in the room as a grid, with the hand pointer" width="49%">
+  <img src="assets/readme/demo-window.jpg" alt="An app window floating above the desk, with the hand pointer and the window toolbar" width="49%">
+  <br>
+  <img src="assets/readme/demo-lake.jpg" alt="Lake environment with an app window and the wrist menu" width="49%">
+  <img src="assets/readme/demo-windows.jpg" alt="Two app windows side by side in the room, one moved with the hand" width="49%">
+</p>
+</details>
 
 ## Gestures
 
@@ -70,6 +97,11 @@ Your PC's screen appears as a floating window in VR. The phone connects to the P
 **What you need:** for the one-file app, only a Windows PC. For the scripts: a Windows PC with ffmpeg installed once (`winget install Gyan.FFmpeg` in a terminal, or a build from https://ffmpeg.org/download.html; put `ffmpeg.exe` next to the scripts or on PATH). For Wi-Fi, the phone and PC must be on the same Wi-Fi/router. For the USB cable mode you also need `adb` on the PC once (it comes from Google's free Android Platform Tools: `winget install Google.PlatformTools` in a terminal) and USB debugging turned on on the phone (Settings → Developer options → USB debugging), with a data cable (not a charge-only cable). The scripts offer to install ffmpeg and adb for you if they are missing.
 
 ### One-file Windows app: `pc/LoomisStream.exe` (recommended)
+
+<p align="center">
+  <img src="pc/preview/live-usb.png" alt="Loomis Stream on Windows, live over a USB cable" width="49%">
+  <img src="pc/preview/dark-how-to-connect-wifi.png" alt="Loomis Stream How to Connect guide in dark mode" width="49%">
+</p>
 
 `pc/LoomisStream.exe` is a small Windows app (about 91 MB) that does both the USB cable mode and the Wi-Fi mode in a single file. ffmpeg and adb are packed inside it, so nothing else needs to be installed on the PC, and there are no batch files or scripts to keep together. It sends exactly the same stream to the phone as the scripts below, so it works with the app as it is.
 
