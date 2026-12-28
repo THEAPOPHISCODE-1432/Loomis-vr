@@ -85,6 +85,8 @@ namespace LoomisStream
         private long _streamStartStamp;
         private double _smoothedMbps;
 
+        // Longest a write to the phone may stall before the connection is treated as dead (milliseconds).
+        private const int SendStallTimeoutMs = 30000;
         private string _activeEncoder = "x264";
         private string _encoderLabel = "";
         // Screen capture method. GPU capture (Windows Desktop Duplication) keeps the CPU free and holds a steady
@@ -861,7 +863,11 @@ namespace LoomisStream
             bool usbMode = _settings.Mode == StreamMode.Usb;
             _client = client;
             try { client.NoDelay = true; } catch { }
-            try { client.SendTimeout = 5000; } catch { }
+            // A Wi-Fi hiccup can stall the phone for a few seconds without the connection being dead. Only
+            // stop waiting after this long without the socket accepting a single byte; a phone that really
+            // went away is also dropped by TCP itself, usually sooner. A 5 second limit turned short
+            // stalls into "Phone disconnected" in the middle of a perfectly good stream.
+            try { client.SendTimeout = SendStallTimeoutMs; } catch { }
             _clientAddress = usbMode ? "USB cable" : FormatClient(client);
             _bytesTotal = 0;
             Interlocked.Exchange(ref _streamStartStamp, 0);
