@@ -18,8 +18,9 @@ import java.nio.ByteBuffer
  * Receives the PC's H.264 stream over the local network and decodes it straight into [surface]
  * (the window's SurfaceTexture) with the phone's hardware decoder. One worker thread handles the
  * socket and the decoder; nothing is queued in between, so a slow frame never piles up behind older ones.
- * Over USB (address "usb") a connection that drops while the picture was on screen is retried for a while,
- * so plugging the cable back in resumes the stream without tapping reconnect.
+ * When a connection that was already showing the picture drops (Wi-Fi hiccup, the PC re-opening its end,
+ * the USB cable unplugged) it is retried for a while, so the stream comes back without tapping reconnect.
+ * A connection that goes silent while streaming is treated the same way instead of freezing forever.
  */
 class PcStream(
     private val host: String,
@@ -64,6 +65,8 @@ class PcStream(
         stopped = true
         runCatching { socket?.close() }
         runCatching { codec?.stop() }
+        // Wakes the worker from the pause between connection attempts so it exits right away.
+        runCatching { thread.interrupt() }
     }
 
     /** Stops and waits briefly for the worker to let go of [surface]. */
@@ -84,23 +87,45 @@ class PcStream(
                     listener.onState(
                         State.CONNECTING,
                         when {
-                            reconnecting -> USB_UNPLUGGED
+                            usb && reconnecting -> USB_UNPLUGGED
                             usb -> "Connecting over USB cable"
+                            reconnecting -> "Reconnecting to $host:$port"
                             else -> "Connecting to $host:$port"
                         },
                     )
-                    val s = connect()
+                    val attempts = when {
+                        reconnecting -> RECONNECT_ATTEMPTS
+                        usb -> USB_CONNECT_ATTEMPTS
+                        else -> CONNECT_ATTEMPTS
+                    }
+                    val s = connect(attempts, retryUnreachable = reconnecting)
                     if (stopped) return
                     s.getOutputStream().apply { write(PcStreamProtocol.HELLO); flush() }
+                    // The PC sends a picture 60 times a second for as long as it shares, so silence means the
+                    // link (or the PC) went away. Without a read timeout the window would sit on a frozen
+                    // picture forever. Starting up may take a little longer (the PC tries capture methods and
+                    // encoders in turn), so the first bytes get more time than a gap during playback.
+                    s.soTimeout = START_TIMEOUT_MS
                     val input = DataInputStream(BufferedInputStream(s.getInputStream(), READ_SIZE))
                     val splitter = AnnexBSplitter(::onAccessUnit)
                     val buf = ByteArray(READ_SIZE)
+                    var started = false
                     while (!stopped) {
-                        val n = input.read(buf)
+                        val n = try {
+                            input.read(buf)
+                        } catch (e: SocketTimeoutException) {
+                            if (stopped) return
+                            failure = "No video from $host:$port; reconnecting"
+                            break
+                        }
                         if (n < 0) break
+                        if (!started) {
+                            started = true
+                            runCatching { s.soTimeout = SILENCE_TIMEOUT_MS }
+                        }
                         splitter.feed(buf, 0, n)
                     }
-                    if (!stopped) {
+                    if (!stopped && failure == null) {
                         splitter.flush()
                         // With adb reverse the socket can connect and close at once when nothing is listening on the PC.
                         failure = if (usb && codec == null) "No PC stream over USB; run start-pc-stream-usb.bat" else "PC stopped sharing"
@@ -115,15 +140,17 @@ class PcStream(
                 }
 
                 if (failure == null) return // stopped
-                if (usb && codec != null) {
-                    // The cable was unplugged (or the USB script was closed) while the picture was on screen.
-                    // Don't give up yet: keep trying for a while, so plugging the cable back in brings the
-                    // picture back by itself. The PC helper re-creates the tunnel as soon as the phone is back.
+                // Once the stream has started, a dropped connection is almost always temporary: a Wi-Fi hiccup,
+                // the PC going back to waiting for the phone (it accepts the next connection right away), or
+                // the cable being unplugged. Don't give up yet: keep trying for a while, so the picture comes
+                // back by itself (over USB the PC helper re-creates the tunnel as soon as the phone is back).
+                // Only a connection that never produced any picture is reported as a failure straight away.
+                if (codec != null || reconnecting) {
                     releaseDecoder()
                     reconnecting = true
                     continue
                 }
-                listener.onState(State.FAILED, if (reconnecting) USB_LOST else failure)
+                listener.onState(State.FAILED, failure)
                 return
             }
         } finally {
@@ -150,27 +177,23 @@ class PcStream(
     /**
      * Opens the TCP connection. The PC script may be between two runs (it restarts its listener when the
      * phone disconnected), so a refused or unanswered attempt is retried a few times before giving up.
+     * While [retryUnreachable] is set (reconnecting after the stream was on screen), an unreachable host
+     * is retried too: the Wi-Fi link may simply be coming back.
      */
-    private fun connect(): Socket {
+    private fun connect(attempts: Int, retryUnreachable: Boolean): Socket {
         var last: Exception? = null
-        // Over USB the cable may be plugged in (or the PC helper started) a few seconds after the window
-        // opens: the tunnel only exists once the phone is connected, so keep trying much longer than on Wi-Fi.
-        val attempts = if (usb) USB_CONNECT_ATTEMPTS else CONNECT_ATTEMPTS
         for (attempt in 1..attempts) {
             if (stopped) throw SocketException("stopped")
             val s = Socket()
             socket = s
             try {
-                // A short kernel receive queue: if the phone hitches, old frames are dropped by TCP instead of
-                // piling up and playing back late. At 8 Mbps this is about 130 ms of video: enough to ride out
-                // a Wi-Fi hiccup, short enough that a stall never turns into visible delay.
-                runCatching { s.receiveBufferSize = RCVBUF }
                 s.tcpNoDelay = true
                 s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
                 return s
             } catch (e: NoRouteToHostException) {
                 runCatching { s.close() }
-                throw e
+                if (!retryUnreachable) throw e
+                last = e
             } catch (e: SocketTimeoutException) {
                 runCatching { s.close() }
                 last = e
@@ -362,15 +385,22 @@ class PcStream(
 
     private companion object {
         const val CONNECT_TIMEOUT_MS = 2000
+        /** Attempts for a first connection over Wi-Fi before the error is shown. */
         const val CONNECT_ATTEMPTS = 3
+        /** Attempts for a first connection over USB: the tunnel only exists once the phone is plugged in. */
         const val USB_CONNECT_ATTEMPTS = 25
+        /** Attempts to get the picture back after a connection that was already streaming dropped. */
+        const val RECONNECT_ATTEMPTS = 25
+        /** Time without a single byte from the PC before a fresh connection is given up (capture/encoder start). */
+        const val START_TIMEOUT_MS = 20_000
+        /** Time without a single byte from the PC while streaming before the link is treated as lost. */
+        const val SILENCE_TIMEOUT_MS = 10_000
         const val RETRY_DELAY_MS = 700L
         /** Shown while the cable is out and the stream keeps trying to reconnect. */
         const val USB_UNPLUGGED = "USB cable unplugged; plug it back in"
         /** Shown when the stream gave up after the USB connection was lost. */
         const val USB_LOST = "USB connection lost; re-plug the cable and tap reconnect"
         const val READ_SIZE = 64 * 1024
-        const val RCVBUF = 64 * 1024
         const val STAT_PERIOD_NS = 2_000_000_000L
         const val STAT_MAX_US = 5_000_000L
     }
