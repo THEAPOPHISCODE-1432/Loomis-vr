@@ -23,6 +23,22 @@ namespace LoomisStream
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern uint RegisterWindowMessage(string message);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetHandleInformation(IntPtr handle, int mask, int flags);
+
+        // Keeps a socket handle out of child processes (ffmpeg, adb). The .NET Framework starts children with
+        // handle inheritance switched on, so a long-lived adb server spawned while sharing would otherwise keep
+        // the port's listening socket open after the app closed it - and the next start would find the port
+        // "already in use" until adb (or Windows) restarted. HANDLE_FLAG_INHERIT = 1, cleared to 0.
+        public static void MarkHandleNonInheritable(IntPtr handle)
+        {
+            try
+            {
+                if (handle != IntPtr.Zero && handle != new IntPtr(-1)) SetHandleInformation(handle, 1, 0);
+            }
+            catch { }
+        }
+
         // Asks Windows 11 to round the window corners; harmlessly ignored on older Windows versions.
         public static void TryRoundCorners(IntPtr hwnd)
         {

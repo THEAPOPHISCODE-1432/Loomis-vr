@@ -309,7 +309,7 @@ namespace LoomisStream
                 {
                     Log("Could not open port " + _settings.Port + ": another program is already listening on it.");
                     Emit(EnginePhase.Error, StateTone.Error, "Port " + _settings.Port + " is already in use",
-                        "Another Loomis Stream window is still running. Close it, then tap Start Sharing again.");
+                        "Another Loomis Stream window or a PC stream script is still running. Close it, then tap Start Sharing again.");
                     return;
                 }
                 IPAddress bindAddress = _settings.Mode == StreamMode.Usb ? IPAddress.Loopback : IPAddress.Any;
@@ -318,6 +318,9 @@ namespace LoomisStream
                 {
                     listener = new TcpListener(bindAddress, _settings.Port);
                     listener.Start();
+                    // Background helpers (adb, ffmpeg) must never inherit this socket: a leftover adb server
+                    // holding it would keep the port busy after the app closed it.
+                    try { Native.MarkHandleNonInheritable(listener.Server.Handle); } catch { }
                 }
                 catch (Exception ex)
                 {
@@ -838,6 +841,7 @@ namespace LoomisStream
                         _pendingAccept = null;
                         _pendingAcceptListener = null;
                         try { client = listener.EndAcceptTcpClient(ar); } catch { return false; }
+                        try { if (client != null) Native.MarkHandleNonInheritable(client.Client.Handle); } catch { }
                         return true;
                     }
                     if (timeoutMs != Timeout.Infinite && sw.ElapsedMilliseconds >= timeoutMs) return true;
