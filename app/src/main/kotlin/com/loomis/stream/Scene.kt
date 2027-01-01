@@ -1199,7 +1199,8 @@ class Scene(
         fun toggle(title: String, value: Boolean, set: (Boolean) -> Unit) {
             val y = rowY()
             label(home, title, -w / 2 + 0.085f, y, 0.042f, align = -1f, maxEm = 24f).z = 0.005f
-            val onColor = floatArrayOf(0.2f, 0.78f, 0.35f, 1f)
+            val th = UiThemePreset.entries[prefs.uiThemePreset.coerceIn(0, UiThemePreset.entries.lastIndex)]
+            val onColor = floatArrayOf(th.r, th.g, th.b, 1f)
             val offColor = floatArrayOf(1f, 1f, 1f, 0.18f)
             home.add(Element(w / 2 - 0.145f, y, 0.145f, 0.078f, Shaders.SOLID).apply {
                 radius = 0.039f
@@ -1829,9 +1830,13 @@ class Scene(
         val hand = if (room.active && !room.tracked) 1 else if (!prefs.hands) 0 else if (handSeen) 2 else 3
         // A silent room search runs in the background: the pill just says "Finding room", nothing pops up.
         val finding = locating && room.active && !room.mapLocked
+        val aiReady = host.aiSnapshot().localLoaded
+        val padOn = !host.controllerStatus().startsWith("No ")
+        val profileTag = interactionProfiles.firstOrNull { it.id == prefs.activeProfileId }?.name ?: ""
         val key = hand.toLong() or (windows.size.toLong() shl 3) or (thermal.batteryPercent.toLong() shl 9) or
             (thermal.batteryTemp.toInt().toLong() shl 23) or (if (prefs.hands || room.active) 1L shl 40 else 0L) or
-            (if (finding) 1L shl 41 else 0L)
+            (if (finding) 1L shl 41 else 0L) or (if (aiReady) 1L shl 42 else 0L) or (if (padOn) 1L shl 43 else 0L) or
+            ((prefs.activeProfileId.hashCode().toLong() and 0xFFL) shl 44)
         if (key == statusKey && statusClock == statusShownClock) return
         statusKey = key
         statusShownClock = statusClock
@@ -1842,11 +1847,17 @@ class Scene(
             hand == 3 -> "   ·   Looking for hand"
             else -> ""
         }
-        val value = statusClock + "   ·   " + thermal.batteryPercent + "%   ·   " + thermal.batteryTemp.toInt() + "°C" + handText
+        val extra = buildString {
+            if (profileTag.isNotEmpty()) append("   ·   ").append(profileTag)
+            if (aiReady) append("   ·   AI")
+            if (padOn) append("   ·   Pad")
+        }
+        val value = statusClock + "   ·   " + thermal.batteryPercent + "%   ·   " + thermal.batteryTemp.toInt() + "°C" + handText + extra
         val hasWindows = windows.isNotEmpty()
+        val pillW = (0.74f + value.length * 0.017f).coerceIn(0.82f, 1.56f)
         status.rebuild {
-            status.add(Element(0f, if (hasWindows) 0.06f else 0f, if (prefs.hands || room.active) 1.15f else 0.74f, 0.09f, Shaders.GLASS).apply { radius = 0.045f; color = floatArrayOf(0f, 0f, 0f, 0f); blocks = false })
-            label(status, value, 0f, if (hasWindows) 0.06f else 0f, 0.042f, 600).z = 0.005f
+            status.add(Element(0f, if (hasWindows) 0.06f else 0f, pillW, 0.09f, Shaders.GLASS).apply { radius = 0.045f; color = floatArrayOf(0f, 0f, 0f, 0f); blocks = false })
+            label(status, value, 0f, if (hasWindows) 0.06f else 0f, 0.039f, 600, maxEm = 46f).z = 0.005f
             if (hasWindows) {
                 status.add(Element(-0.15f, -0.055f, 0.52f, 0.095f, Shaders.GLASS).apply {
                     radius = 0.0475f
@@ -3806,10 +3817,12 @@ class Scene(
         // While typing by gaze the hand is ignored: no fingertip marks, no pinch ring, only the gaze dot (and the
         // dwell ring when gaze-to-select is on).
         val handRing = handSeen && !gazeTyping
-        val ring = if (handRing) closeness.coerceAtLeast(0.01f) else if (dwell > 0.12f) dwell else 0f
+        val gHold = if (handRing) gestureRegistry.holdProgress else 0f
+        val ring = if (gHold > 0.08f) gHold else if (handRing) closeness.coerceAtLeast(0.01f) else if (dwell > 0.12f) dwell else 0f
         if (ring > 0f) {
             glUniform1i(quad["uMode"], Shaders.RING)
-            glUniform2f(quad["uSize"], t * 0.042f, t * 0.042f)
+            val rSize = if (gHold > 0.08f) t * 0.056f else t * 0.042f
+            glUniform2f(quad["uSize"], rSize, rSize)
             glUniform1f(quad["uParam"], ring)
             drawUnit()
         }

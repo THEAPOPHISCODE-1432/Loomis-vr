@@ -66,6 +66,24 @@ class HybridAiEngine(
         private set
     @Volatile var lastBackendSummary: String = ""
         private set
+    @Volatile var modelPrepStatus: String = ""
+        private set
+
+    init {
+        // Automatically unpack a preloaded bundled GGUF model (e.g., Qwen3 0.6B Q4_K_M) in the background
+        // if no local model has been installed yet. Never blocks the UI or GL rendering thread.
+        worker.execute {
+            val unpacked = LocalModelManager.ensureBundledModel(context, prefs) { p ->
+                modelPrepStatus = p.error ?: p.message
+                lastStatus = modelPrepStatus
+                onStateChanged()
+            }
+            if (unpacked != null && prefs.aiLocalModelPath.isEmpty()) {
+                prefs.aiLocalModelPath = unpacked.absolutePath
+                prefs.aiLocalModelName = unpacked.name
+            }
+        }
+    }
 
     fun hasMicPermission(): Boolean = voice.hasMicPermission()
     fun isLocalLoaded(): Boolean = LocalLlamaBridge.isLoaded()
@@ -107,10 +125,23 @@ class HybridAiEngine(
     }
 
     fun loadLocalModelAsync() {
-        val path = prefs.aiLocalModelPath
-        if (path.isEmpty()) {
-            lastStatus = "Pick a Qwen3 1.7B .gguf file on the Start screen first"
+        var path = prefs.aiLocalModelPath
+        if (path.isEmpty() || !java.io.File(path).isFile) {
+            lastStatus = "Checking preloaded local AI model…"
             onStateChanged()
+            worker.execute {
+                val unpacked = LocalModelManager.ensureBundledModel(context, prefs) { p ->
+                    modelPrepStatus = p.error ?: p.message
+                    lastStatus = modelPrepStatus
+                    onStateChanged()
+                }
+                if (unpacked != null) {
+                    loadResolvedPath(unpacked.absolutePath)
+                } else {
+                    lastStatus = "Download Qwen3 0.6B/1.7B or pick a .gguf file on Start screen → AI"
+                    onStateChanged()
+                }
+            }
             return
         }
         if (!busyFlag.compareAndSet(false, true)) return
@@ -119,25 +150,39 @@ class HybridAiEngine(
         onStateChanged()
         worker.execute {
             try {
-                val hw = monitor.snapshot(thermalLevel())
-                val plan = SnapdragonOptimizer.plan(hw, prefs.aiCtxSize, prefs.aiTargetThreads, prefs.aiUseGpuOffload)
-                lastBackendSummary = plan.backendSummary
-                if (!plan.allowed) {
-                    lastStatus = plan.denyReason ?: "Cannot load model right now"
-                    return@execute
-                }
-                val ok = LocalLlamaBridge.loadModel(path, plan)
-                if (ok) {
-                    lastUsedAtMs = System.currentTimeMillis()
-                    lastModelInfo = LocalLlamaBridge.modelInfo()
-                    lastBackend = AiBackend.LOCAL_QWEN.label
-                    lastStatus = "Loaded (${plan.nThreads} thr, ctx ${plan.nCtx})"
-                } else {
-                    lastStatus = if (!LocalLlamaBridge.isNativeAvailable) {
-                        "Native llama.cpp library missing in this build"
-                    } else "Failed to load GGUF model file"
-                }
+                loadResolvedPath(path, alreadyLocked = true)
             } finally {
+                busy = false
+                busyFlag.set(false)
+                onStateChanged()
+            }
+        }
+    }
+
+    private fun loadResolvedPath(path: String, alreadyLocked: Boolean = false) {
+        if (!alreadyLocked && !busyFlag.compareAndSet(false, true)) return
+        if (!alreadyLocked) busy = true
+        try {
+            val hw = monitor.snapshot(thermalLevel())
+            val plan = SnapdragonOptimizer.plan(hw, prefs.aiCtxSize, prefs.aiTargetThreads, prefs.aiUseGpuOffload)
+            lastBackendSummary = plan.backendSummary
+            if (!plan.allowed) {
+                lastStatus = plan.denyReason ?: "Cannot load model right now"
+                return
+            }
+            val ok = LocalLlamaBridge.loadModel(path, plan)
+            if (ok) {
+                lastUsedAtMs = System.currentTimeMillis()
+                lastModelInfo = LocalLlamaBridge.modelInfo()
+                lastBackend = AiBackend.LOCAL_QWEN.label
+                lastStatus = "Loaded ${java.io.File(path).name} (${plan.nThreads} thr, ctx ${plan.nCtx})"
+            } else {
+                lastStatus = if (!LocalLlamaBridge.isNativeAvailable) {
+                    "Native llama.cpp library missing in this build"
+                } else "Failed to load GGUF model file"
+            }
+        } finally {
+            if (!alreadyLocked) {
                 busy = false
                 busyFlag.set(false)
                 onStateChanged()

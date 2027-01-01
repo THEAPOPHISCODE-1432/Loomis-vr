@@ -54,8 +54,8 @@ android {
         }
     }
     buildFeatures { aidl = true; buildConfig = true }
-    // "mp4": the bundled 360° videos are read straight from the APK by the video player (no copy or unpacking).
-    androidResources { noCompress += listOf("task", "mp4") }
+    // "mp4" and "gguf": bundled videos and preloaded local AI models are stored uncompressed for direct reading.
+    androidResources { noCompress += listOf("task", "mp4", "gguf") }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
