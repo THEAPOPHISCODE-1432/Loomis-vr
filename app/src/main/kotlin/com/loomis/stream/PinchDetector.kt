@@ -21,11 +21,25 @@ class PinchDetector(private val sink: Sink) {
     private var missing = 0
     private var closeThresh = CLOSE
     private var openThresh = OPEN
+    private var lostOpenFrames = 6
+    private var lostPinchedFrames = 12
 
     fun setThresholds(close: Float, open: Float) {
         closeThresh = close.coerceIn(0.20f, 0.48f)
         openThresh = open.coerceIn(closeThresh + 0.06f, 0.68f)
     }
+
+    fun setRecoveryFrames(openFrames: Int = 6, pinchedFrames: Int = 12) {
+        lostOpenFrames = openFrames.coerceIn(3, 24)
+        lostPinchedFrames = pinchedFrames.coerceIn(lostOpenFrames, 30)
+    }
+
+    /** 0 when tracking cleanly, approaching 1 right before tracking-loss timeout resets the hand. */
+    val lossProgress: Float
+        get() {
+            val limit = if (down) lostPinchedFrames else lostOpenFrames
+            return (missing.toFloat() / limit.coerceAtLeast(1)).coerceIn(0f, 1f)
+        }
 
     /** [gap]: thumb-to-index fingertip distance / palm size, measured in 3D. */
     fun update(tips: FloatArray, gap: Float, depth: Float, palm: Float = 0f) {
@@ -48,7 +62,7 @@ class PinchDetector(private val sink: Sink) {
     /** The hand left the image; a few frames of tolerance are allowed. */
     fun lost() {
         // The hand often vanishes for a few frames while pinched; don't release mid-drag.
-        if (seen && ++missing >= if (down) 12 else 6) reset()
+        if (seen && ++missing >= if (down) lostPinchedFrames else lostOpenFrames) reset()
     }
 
     fun reset() {

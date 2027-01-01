@@ -28,6 +28,10 @@ import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
+import com.loomis.stream.input.HandFrame
+import com.loomis.stream.input.HandKinematics
+import com.loomis.stream.input.HandSide
+import com.loomis.stream.input.HandTrackingConfig
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.hypot
@@ -44,7 +48,54 @@ class CameraFeed(
     private val onError: (String) -> Unit,
     private val pinch2: PinchDetector? = null,
     private val onLandmarks: ((FloatArray) -> Unit)? = null,
+    private val onHandFrame: ((HandFrame) -> Unit)? = null,
 ) {
+    /** Optional worker-thread callback receiving full dual-hand frames for custom gestures & calibration. */
+    @Volatile var handFrameSink: ((HandFrame) -> Unit)? = onHandFrame
+    @Volatile private var handConfig = HandTrackingConfig()
+    private var lumaScratch: IntArray? = null
+    private var lumaCheckFrame = 0
+    private var activeGammaLut: ByteArray? = null
+    @Volatile private var lastAvgLuma = 128f
+    val averageLuma: Float get() = lastAvgLuma
+
+    /** Live pinch gap calibration window (runs strictly on worker thread, zero GL blocking). */
+    @Volatile private var calibrating = false
+    private var calibMinGap = Float.MAX_VALUE
+    private var calibMaxGap = 0f
+
+    fun startPinchCalibration() {
+        calibMinGap = Float.MAX_VALUE
+        calibMaxGap = 0f
+        calibrating = true
+    }
+
+    /** Finishes calibration and returns recommended pinchScaleBias, or null if insufficient motion was observed. */
+    fun finishPinchCalibration(): Float? {
+        calibrating = false
+        val lo = calibMinGap
+        val hi = calibMaxGap
+        if (lo == Float.MAX_VALUE || hi - lo < 0.16f) return null
+        return HandKinematics.calibratePinchScale(openGap = hi, closedGap = lo)
+    }
+
+    fun setHandTrackingConfig(config: HandTrackingConfig) {
+        val next = config.clamped()
+        val prev = handConfig
+        handConfig = next
+        pinch.setRecoveryFrames(next.recoveryHoldFrames, (next.recoveryHoldFrames + 6).coerceAtMost(30))
+        pinch2?.setRecoveryFrames(next.recoveryHoldFrames, (next.recoveryHoldFrames + 6).coerceAtMost(30))
+        val threshChanged =
+            kotlin.math.abs(prev.minDetectionConfidence - next.minDetectionConfidence) > 0.04f ||
+                kotlin.math.abs(prev.minPresenceConfidence - next.minPresenceConfidence) > 0.04f ||
+                kotlin.math.abs(prev.minTrackingConfidence - next.minTrackingConfidence) > 0.04f
+        if (threshChanged) {
+            worker.execute {
+                landmarker?.close()
+                landmarker = null
+            }
+        }
+    }
     /** Returns a defensive copy of the latest camera bitmap in memory (used only when user triggers AI Vision). */
     fun captureFrameCopy(): Bitmap? = synchronized(lock) {
         frame?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, false)
@@ -459,10 +510,32 @@ class CameraFeed(
         lastDetect = now
         if (handsFailed) return
         // An already small image is passed as is, keeping its aspect ratio.
-        val target = if (source.width <= DETECT_W) source else
+        var target = if (source.width <= DETECT_W) source else
             (small ?: Bitmap.createBitmap(DETECT_W, DETECT_H, Bitmap.Config.ARGB_8888).also { small = it }).also {
                 Canvas(it).drawBitmap(source, null, Rect(0, 0, DETECT_W, DETECT_H), paint)
             }
+        // Optional lightweight low-light gamma boost (sampled every 6th frame so overhead stays minimal).
+        if (handConfig.lowLightBoost) {
+            val w = target.width
+            val h = target.height
+            val buf = lumaScratch?.takeIf { it.size == w * h } ?: IntArray(w * h).also { lumaScratch = it }
+            if (lumaCheckFrame++ % 6 == 0) {
+                target.getPixels(buf, 0, w, 0, 0, w, h)
+                val luma = HandKinematics.estimateLuma(buf, step = 48)
+                lastAvgLuma = luma
+                val gamma = HandKinematics.recommendedGamma(luma)
+                activeGammaLut = if (gamma < 0.99f) HandKinematics.buildGammaLut(gamma) else null
+            }
+            val lut = activeGammaLut
+            if (lut != null) {
+                val dst = small?.takeIf { it.width == w && it.height == h && it.isMutable }
+                    ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { small = it }
+                if (lumaCheckFrame % 6 != 1) target.getPixels(buf, 0, w, 0, 0, w, h)
+                HandKinematics.applyLutInPlace(buf, lut)
+                dst.setPixels(buf, 0, w, 0, 0, w, h)
+                target = dst
+            }
+        }
         try {
             val detector = landmarker ?: create().also { landmarker = it }
             handle(detector.detectForVideo(BitmapImageBuilder(target).build(), now), project)
@@ -484,6 +557,7 @@ class CameraFeed(
             pinch2?.lost()
             return
         }
+        val nowMs = SystemClock.uptimeMillis()
         fun processHand(index: Int, target: PinchDetector): Float {
             val hand = result.landmarks()[index]
             val world = result.worldLandmarks()[index]
@@ -491,7 +565,12 @@ class CameraFeed(
                 (world[a].x() - world[b].x()).let { it * it } + (world[a].y() - world[b].y()).let { it * it } +
                     (world[a].z() - world[b].z()).let { it * it },
             )
-            val gap = distance(4, 8) / distance(0, 9).coerceAtLeast(0.01f)
+            val rawGap = distance(4, 8) / distance(0, 9).coerceAtLeast(0.01f)
+            if (index == 0 && calibrating) {
+                if (rawGap < calibMinGap) calibMinGap = rawGap
+                if (rawGap > calibMaxGap) calibMaxGap = rawGap
+            }
+            val gap = rawGap / handConfig.pinchScaleBias.coerceIn(0.75f, 1.35f)
             val tips = FloatArray(10)
             for ((i, joint) in TIPS.withIndex()) project(hand[joint].x(), hand[joint].y(), tips, i * 2)
             var real = 0f
@@ -509,20 +588,23 @@ class CameraFeed(
             project(hand[17].x(), hand[17].y(), b, 0)
             val ax = a[0] - w0[0]; val ay = a[1] - w0[1]; val bx = b[0] - w0[0]; val by = b[1] - w0[1]
             val turn = (ax * by - ay * bx) / (hypot(ax, ay) * hypot(bx, by)).coerceAtLeast(1e-5f)
-            val label = result.handedness().getOrNull(index)?.firstOrNull()?.categoryName()
+            val category = result.handedness().getOrNull(index)?.firstOrNull()
+            val label = category?.categoryName()
+            val confidence = category?.score() ?: 0.7f
+            val side = HandSide.fromLabel(label)
             val palm = when (label) { "Left" -> turn; "Right" -> -turn; else -> 0f }
-            if (index == 0) {
-                lastPalm = palm
-                if (onLandmarks != null) {
-                    val flat = FloatArray(42)
-                    for (j in 0 until 21.coerceAtMost(hand.size)) {
-                        flat[j * 2] = hand[j].x()
-                        flat[j * 2 + 1] = hand[j].y()
-                    }
-                    onLandmarks.invoke(flat)
+            val depth = real / seen.coerceAtLeast(0.01f)
+            if (index == 0) lastPalm = palm
+            if (onLandmarks != null || handFrameSink != null) {
+                val flat = FloatArray(42)
+                for (j in 0 until 21.coerceAtMost(hand.size)) {
+                    flat[j * 2] = hand[j].x()
+                    flat[j * 2 + 1] = hand[j].y()
                 }
+                if (index == 0) onLandmarks?.invoke(flat)
+                handFrameSink?.invoke(HandFrame(side, confidence, flat, tips.copyOf(), gap, depth, palm, nowMs))
             }
-            target.update(tips, gap, real / seen.coerceAtLeast(0.01f), palm)
+            target.update(tips, gap, depth, palm)
             return gap
         }
         lastHand = SystemClock.uptimeMillis()
@@ -555,10 +637,10 @@ class CameraFeed(
                 .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").setDelegate(delegate).build())
                 .setRunningMode(RunningMode.VIDEO)
                 .setNumHands(handsCount)
-                .setMinHandDetectionConfidence(0.4f)
+                .setMinHandDetectionConfidence(handConfig.minDetectionConfidence)
                 // Confidence drops when fingers touch; don't drop the hand right away.
-                .setMinHandPresenceConfidence(0.35f)
-                .setMinTrackingConfidence(0.35f)
+                .setMinHandPresenceConfidence(handConfig.minPresenceConfidence)
+                .setMinTrackingConfidence(handConfig.minTrackingConfidence)
                 .build(),
         )
         return try {
