@@ -30,15 +30,64 @@ import com.loomis.stream.ai.AiMode
 import com.loomis.stream.ai.CloudProvider
 import com.loomis.stream.ai.LocalLlamaBridge
 import com.loomis.stream.ai.SnapdragonMonitor
+import com.loomis.stream.config.BorderStyle
+import com.loomis.stream.config.InteractionProfile
+import com.loomis.stream.config.ProfileKind
+import com.loomis.stream.config.ProfileStore
+import com.loomis.stream.config.ReticleShape
+import com.loomis.stream.config.TurnMode
+import com.loomis.stream.config.UiThemePreset
+import com.loomis.stream.config.WindowAnchorMode
+import com.loomis.stream.config.WindowSizePreset
+import com.loomis.stream.input.GamepadManager
+import com.loomis.stream.input.StickRole
 import rikka.shizuku.Shizuku
 
 /** Regular app screen: setup status, selection method and entry into VR. */
 class StartActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
     private lateinit var aiVault: AiKeyVault
+    private lateinit var gamepadManager: GamepadManager
     private lateinit var list: LinearLayout
     private var aiModelStatus: String? = null
+    private var profileStatus: String? = null
     private val aiExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    private val exportProfilesDoc = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) {
+            runCatching {
+                val list = ProfileStore.importJson(prefs.interactionProfilesJson).getOrNull()?.profiles ?: ProfileStore.builtIns()
+                val json = ProfileStore.exportJson(list, prefs.activeProfileId)
+                contentResolver.openOutputStream(uri)?.use { out -> out.write(json.toByteArray(Charsets.UTF_8)) }
+                    ?: error("Couldn't open file for export")
+            }.onSuccess {
+                profileStatus = "Exported interaction profiles JSON"
+            }.onFailure { e ->
+                profileStatus = "Export failed: ${e.message}"
+            }
+            render()
+        }
+    }
+
+    private val importProfilesDoc = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                val raw = contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+                    ?: error("Couldn't read file")
+                val bundle = ProfileStore.importJson(raw).getOrThrow()
+                prefs.interactionProfilesJson = ProfileStore.exportJson(bundle.profiles, bundle.activeId)
+                prefs.activeProfileId = bundle.activeId
+                bundle.profiles.firstOrNull { it.id == bundle.activeId }?.let(::applyProfileToPrefs)
+                val mig = bundle.migratedFrom?.let { " (migrated v$it→v${bundle.schemaVersion})" }.orEmpty()
+                "Imported ${bundle.profiles.size} profiles$mig"
+            }.onSuccess { msg ->
+                profileStatus = msg
+            }.onFailure { e ->
+                profileStatus = "Invalid JSON: ${e.message}"
+            }
+            render()
+        }
+    }
     /** Imports a user-chosen Qwen3 1.7B GGUF model via SAF into app-private storage (no storage permission). */
     private val pickGgufModel = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -152,6 +201,7 @@ class StartActivity : ComponentActivity() {
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         prefs = Prefs(this)
         aiVault = AiKeyVault(this)
+        gamepadManager = GamepadManager(this, onDevicesChanged = { runOnUiThread(::render) })
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         setContentView(ScrollView(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -171,11 +221,13 @@ class StartActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        gamepadManager.start()
         render()
     }
 
     override fun onPause() {
         super.onPause()
+        gamepadManager.stop()
         // Keep a typed PC address even if the screen is left without the field losing focus first.
         savePc?.invoke()
     }
@@ -555,6 +607,140 @@ class StartActivity : ComponentActivity() {
             addView(toggleRow("Prefer GPU offload when compiled", prefs.aiUseGpuOffload) { prefs.aiUseGpuOffload = it })
         }
 
+        card {
+            addView(label("Interaction profiles & backup", 17f, 700, TEXT))
+            addView(body("Switch complete setups (theme, pointer, comfort, gestures & controller) or back up/restore versioned JSON via Android's file picker."))
+            val profiles = ProfileStore.importJson(prefs.interactionProfilesJson).getOrNull()?.profiles ?: ProfileStore.builtIns()
+            profiles.chunked(3).forEach { chunk ->
+                val row = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                chunk.forEachIndexed { idx, p ->
+                    val active = p.id == prefs.activeProfileId
+                    row.addView(pill(p.name, if (active) Pill.Primary else Pill.Tinted) {
+                        applyProfileToPrefs(p)
+                        profileStatus = "Active: ${p.name}"
+                        render()
+                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < chunk.lastIndex) rightMargin = dp(6) })
+                }
+                addView(row, params(bottom = 6))
+            }
+            val bakRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            bakRow.addView(pill("Export JSON…", Pill.Tinted) { exportProfilesDoc.launch("loomis-profiles.json") },
+                LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+            bakRow.addView(pill("Import JSON…", Pill.Tinted) { importProfilesDoc.launch(arrayOf("application/json", "*/*")) },
+                LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(bakRow, params(top = 4, bottom = 6))
+            profileStatus?.let { addView(label(it, 13f, 500, TEXT_2)) }
+        }
+
+        card {
+            addView(label("Hand tracking pro & gestures", 17f, 700, TEXT))
+            addView(body("One Euro smoothing, confidence threshold, low-light luminance boost, and custom gesture timing."))
+            addView(sliderRow("One Euro smoothing cutoff", prefs.handSmoothCutoffPct, 30, 800, { String.format(java.util.Locale.US, "%.1f Hz", it / 100f) }) { prefs.handSmoothCutoffPct = it })
+            addView(sliderRow("One Euro speed response", prefs.handSmoothBetaPct, 2, 250, { String.format(java.util.Locale.US, "%.2f", it / 100f) }) { prefs.handSmoothBetaPct = it })
+            addView(sliderRow("Min hand confidence", prefs.handMinConfPct, 20, 85, { "$it%" }) { prefs.handMinConfPct = it })
+            addView(sliderRow("Pinch calibration scale", prefs.handPinchBiasPct, 75, 135, { "$it%" }) { prefs.handPinchBiasPct = it })
+            addView(sliderRow("Tracking-loss hold frames", prefs.handRecoveryFrames, 4, 24, { "$it frames" }) { prefs.handRecoveryFrames = it })
+            addView(sliderRow("Gesture hold time", prefs.gestureHoldMs, 220, 1200, { "${it} ms" }) { prefs.gestureHoldMs = it })
+            addView(sliderRow("Gesture cooldown", prefs.gestureCooldownMs, 400, 3000, { "${it} ms" }) { prefs.gestureCooldownMs = it })
+            addView(sliderRow("Gesture sensitivity", prefs.gestureSensitivityPct, 60, 180, { "$it%" }) { prefs.gestureSensitivityPct = it })
+            addView(toggleRow("Auto low-light boost (gamma LUT)", prefs.handLowLightBoost) { prefs.handLowLightBoost = it })
+        }
+
+        card {
+            addView(label("Game controllers", 17f, 700, TEXT))
+            addView(body("Supports Xbox, PlayStation, Switch & generic HID controllers. Battery & rumble show only when reported by Android."))
+            addView(label(gamepadManager.statusSummary(), 13f, 500, TEXT_2).apply { setPadding(0, 0, 0, dp(10)) })
+            val roles = StickRole.entries
+            addView(label("Left stick role", 14f, 600, TEXT).apply { setPadding(0, dp(4), 0, dp(4)) })
+            val lRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            roles.take(4).forEachIndexed { idx, r ->
+                val shortLbl = if (r == StickRole.TURN) "Turn" else r.label.substringBefore(' ')
+                lRow.addView(pill(shortLbl, if (prefs.controllerLeftStickRole == idx) Pill.Primary else Pill.Tinted) {
+                    prefs.controllerLeftStickRole = idx; render()
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < 3) rightMargin = dp(4) })
+            }
+            addView(lRow, params(bottom = 8))
+            addView(label("Right stick role", 14f, 600, TEXT).apply { setPadding(0, dp(4), 0, dp(4)) })
+            val rRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            roles.take(4).forEachIndexed { idx, r ->
+                val shortLbl = if (r == StickRole.TURN) "Turn" else r.label.substringBefore(' ')
+                rRow.addView(pill(shortLbl, if (prefs.controllerRightStickRole == idx) Pill.Primary else Pill.Tinted) {
+                    prefs.controllerRightStickRole = idx; render()
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < 3) rightMargin = dp(4) })
+            }
+            addView(rRow, params(bottom = 8))
+            addView(sliderRow("Left stick deadzone", prefs.controllerLeftDeadzonePct, 2, 45, { "$it%" }) { prefs.controllerLeftDeadzonePct = it })
+            addView(sliderRow("Right stick deadzone", prefs.controllerRightDeadzonePct, 2, 45, { "$it%" }) { prefs.controllerRightDeadzonePct = it })
+            addView(sliderRow("Stick sensitivity", prefs.controllerSensitivityPct, 40, 250, { "$it%" }) { prefs.controllerSensitivityPct = it })
+            addView(toggleRow("Invert left stick Y", prefs.controllerInvertLeftY) { prefs.controllerInvertLeftY = it })
+            addView(toggleRow("Invert right stick Y", prefs.controllerInvertRightY) { prefs.controllerInvertRightY = it })
+            addView(toggleRow("Controller haptics (if supported)", prefs.controllerHaptics) { prefs.controllerHaptics = it })
+            addView(pill("Test controller rumble", Pill.Tinted) {
+                val ok = gamepadManager.vibrate(60L, 180)
+                Toast.makeText(this@StartActivity, if (ok) "Rumble sent" else "No haptic motor exposed by controller", Toast.LENGTH_SHORT).show()
+            }, params(top = 6))
+        }
+
+        card {
+            addView(label("VR comfort, pointer & themes", 17f, 700, TEXT))
+            addView(body("Tune turn comfort, vignette, window anchor mode, reticle style, laser beam, borders, and accent theme."))
+            val themes = UiThemePreset.entries
+            addView(label("Accent theme", 14f, 600, TEXT).apply { setPadding(0, dp(4), 0, dp(4)) })
+            themes.chunked(3).forEach { chunk ->
+                val row = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                chunk.forEachIndexed { idx, t ->
+                    row.addView(pill(t.label, if (prefs.uiThemePreset == t.ordinal) Pill.Primary else Pill.Tinted) {
+                        prefs.uiThemePreset = t.ordinal; render()
+                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < chunk.lastIndex) rightMargin = dp(6) })
+                }
+                addView(row, params(bottom = 6))
+            }
+            val borders = BorderStyle.entries
+            addView(label("Window border style", 14f, 600, TEXT).apply { setPadding(0, dp(6), 0, dp(4)) })
+            val bRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            borders.forEachIndexed { idx, b ->
+                bRow.addView(pill(b.label, if (prefs.windowBorderStyle == idx) Pill.Primary else Pill.Tinted) {
+                    prefs.windowBorderStyle = idx; render()
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < borders.lastIndex) rightMargin = dp(4) })
+            }
+            addView(bRow, params(bottom = 6))
+            val reticles = ReticleShape.entries
+            addView(label("Reticle shape", 14f, 600, TEXT).apply { setPadding(0, dp(6), 0, dp(4)) })
+            val rtRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            reticles.forEachIndexed { idx, rs ->
+                rtRow.addView(pill(rs.label, if (prefs.reticleShape == idx) Pill.Primary else Pill.Tinted) {
+                    prefs.reticleShape = idx; render()
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < reticles.lastIndex) rightMargin = dp(3) })
+            }
+            addView(rtRow, params(bottom = 6))
+            addView(toggleRow("Laser pointer beam", prefs.laserEnabled) { prefs.laserEnabled = it })
+            addView(sliderRow("Pointer thickness", prefs.pointerThicknessPct, 50, 220, { "$it%" }) { prefs.pointerThicknessPct = it })
+            addView(sliderRow("Pointer sensitivity", prefs.pointerSensitivityPct, 50, 220, { "$it%" }) { prefs.pointerSensitivityPct = it })
+            addView(sliderRow("Panel transparency", prefs.panelTransparencyPct, 45, 100, { "$it%" }) { prefs.panelTransparencyPct = it })
+            val turnModes = TurnMode.entries
+            val tRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            turnModes.forEachIndexed { idx, tm ->
+                tRow.addView(pill(tm.label, if (prefs.turnMode == idx) Pill.Primary else Pill.Tinted) {
+                    prefs.turnMode = idx; render()
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx == 0) rightMargin = dp(6) })
+            }
+            addView(tRow, params(top = 6, bottom = 6))
+            addView(sliderRow("Snap turn angle", prefs.snapTurnDeg, 15, 90, { "${it}°" }) { prefs.snapTurnDeg = it })
+            addView(sliderRow("Smooth turn speed", prefs.smoothTurnDegPerSec, 25, 180, { "${it}°/s" }) { prefs.smoothTurnDegPerSec = it })
+            addView(sliderRow("Comfort vignette", prefs.vignettePct, 0, 100, { "$it%" }) { prefs.vignettePct = it })
+            addView(sliderRow("Default window distance", prefs.defaultDistanceCm, 110, 450, { String.format(java.util.Locale.US, "%.1f m", it / 100f) }) { prefs.defaultDistanceCm = it })
+            val anchors = WindowAnchorMode.entries
+            val aRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            anchors.forEachIndexed { idx, am ->
+                aRow.addView(pill(am.label, if (prefs.windowAnchorMode == idx) Pill.Primary else Pill.Tinted) {
+                    prefs.windowAnchorMode = idx; render()
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < anchors.lastIndex) rightMargin = dp(4) })
+            }
+            addView(aRow, params(top = 6, bottom = 6))
+            addView(sliderRow("Motion sensitivity", prefs.motionSensitivityPct, 40, 180, { "$it%" }) { prefs.motionSensitivityPct = it })
+            addView(toggleRow("Game mode shortcut profile", prefs.gameModeEnabled) { prefs.gameModeEnabled = it })
+        }
+
         list.addView(pill("Start VR", Pill.Primary) { enter(true) }, params(top = 8))
         list.addView(pill("Try without a headset", Pill.Secondary) { enter(false) }, params(top = 12))
         list.addView(label("To exit, select the exit icon on the left or use the back gesture on the home view.", 13f, 400, TEXT_3).apply {
@@ -562,6 +748,41 @@ class StartActivity : ComponentActivity() {
             setLineSpacing(0f, 1.15f)
             setPadding(dp(8), dp(16), dp(8), 0)
         })
+    }
+
+    private fun applyProfileToPrefs(p: InteractionProfile) {
+        prefs.activeProfileId = p.id
+        prefs.uiThemePreset = p.theme.preset.ordinal
+        prefs.panelTransparencyPct = (p.theme.panelTransparency * 100f).toInt()
+        prefs.windowBorderStyle = p.theme.borderStyle.ordinal
+        prefs.windowSizePreset = p.theme.windowSizePreset.ordinal
+        prefs.reticleShape = p.pointer.reticle.ordinal
+        prefs.laserEnabled = p.pointer.laserEnabled
+        prefs.laserColorPreset = p.pointer.colorPreset.ordinal
+        prefs.pointerThicknessPct = (p.pointer.thickness * 100f).toInt()
+        prefs.pointerSensitivityPct = (p.pointer.sensitivity * 100f).toInt()
+        prefs.turnMode = p.comfort.turnMode.ordinal
+        prefs.snapTurnDeg = p.comfort.snapAngleDeg
+        prefs.smoothTurnDegPerSec = p.comfort.smoothTurnDegPerSec
+        prefs.vignettePct = (p.comfort.vignetteStrength * 100f).toInt()
+        prefs.defaultDistanceCm = (p.comfort.defaultDistanceM * 100f).toInt()
+        prefs.windowAnchorMode = p.comfort.anchorMode.ordinal
+        prefs.motionSensitivityPct = (p.comfort.motionSensitivity * 100f).toInt()
+        prefs.lensMm = p.comfort.lensMm
+        prefs.handSensitivityPct = (p.handConfig.sensitivity * 100f).toInt()
+        prefs.handMinConfPct = (p.handConfig.minDetectionConfidence * 100f).toInt()
+        prefs.handSmoothCutoffPct = (p.handConfig.oneEuroMinCutoff * 100f).toInt()
+        prefs.handSmoothBetaPct = (p.handConfig.oneEuroBeta * 100f).toInt()
+        prefs.handLowLightBoost = p.handConfig.lowLightBoost
+        prefs.handPinchBiasPct = (p.handConfig.pinchScaleBias * 100f).toInt()
+        prefs.handRecoveryFrames = p.handConfig.recoveryHoldFrames
+        prefs.kbTheme = p.keyboardTheme
+        prefs.kbLayout = p.keyboardLayout
+        prefs.kbScalePct = p.keyboardScalePct
+        prefs.defaultCurvePct = p.defaultCurvePct
+        prefs.defaultOpacityPct = p.defaultOpacityPct
+        prefs.defaultDpi = p.defaultDpi
+        prefs.gameModeEnabled = p.kind == ProfileKind.GAMING
     }
 
     private fun enter(stereo: Boolean) {

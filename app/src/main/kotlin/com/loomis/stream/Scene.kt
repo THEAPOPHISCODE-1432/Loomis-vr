@@ -12,6 +12,26 @@ import com.loomis.stream.ai.CloudProvider
 import com.loomis.stream.ai.CustomGesture
 import com.loomis.stream.ai.CustomGestureClassifier
 import com.loomis.stream.ai.VrCommand
+import com.loomis.stream.ai.requiresConfirmation
+import com.loomis.stream.config.BorderStyle
+import com.loomis.stream.config.InteractionProfile
+import com.loomis.stream.config.ProfileKind
+import com.loomis.stream.config.ProfileStore
+import com.loomis.stream.config.ReticleShape
+import com.loomis.stream.config.TurnMode
+import com.loomis.stream.config.UiThemePreset
+import com.loomis.stream.config.WindowAnchorMode
+import com.loomis.stream.config.WindowSizePreset
+import com.loomis.stream.input.ControllerButton
+import com.loomis.stream.input.ControllerFrameOutput
+import com.loomis.stream.input.ControllerProfile
+import com.loomis.stream.input.GestureRegistry
+import com.loomis.stream.input.GestureType
+import com.loomis.stream.input.HandFrame
+import com.loomis.stream.input.HandSide
+import com.loomis.stream.input.OneEuroFilter2D
+import com.loomis.stream.input.StickRole
+import com.loomis.stream.input.VrInputAction
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -77,6 +97,19 @@ class Scene(
         fun aiCancel() {}
         fun aiQuickAsk(prompt: String) {}
         fun aiDeviceLine(): String = ""
+        /** Advanced input, controller, comfort & profile hooks (optional defaults keep stubs compatible). */
+        fun controllerStatus(): String = "No game controller connected"
+        fun controllerPreview(): String = ""
+        fun controllerHaptic(durationMs: Long = 20L) {}
+        fun controllerConfigChanged() {}
+        fun handCalibrationToggle(): String = "Unavailable"
+        fun handLuma(): Float = 128f
+        fun takeScreenshot() {}
+        fun mediaAction(action: VrInputAction): String = ""
+        fun virtualTurn(deltaDeg: Float) {}
+        fun comfortVignette(strength: Float) {}
+        fun aiRecommendProfile(): Pair<ProfileKind, String> = ProfileKind.PRODUCTIVITY to ""
+        fun aiSuggestMapping(goal: String) {}
     }
 
     data class AiUiSnapshot(
@@ -91,7 +124,10 @@ class Scene(
     )
 
     private enum class Tab { APPS, ENVIRONMENTS, SETTINGS, PC, AI }
-    private enum class SettingsPage(val label: String) { GENERAL("General"), OPTICS("Optics"), HANDS("Hands"), WORKSPACE("Space"), ROOM("Room"), AI("AI") }
+    private enum class SettingsPage(val label: String) {
+        GENERAL("General"), OPTICS("Optics"), HANDS("Hands"), GESTURES("Gestures"), GAMEPAD("Pad"), ROOM("Room"),
+        WORKSPACE("Space"), COMFORT("Comfort"), POINTER("Pointer"), THEME("Theme"), PROFILES("Profiles"), AI("AI"),
+    }
 
     private val quad = Program(Shaders.QUAD_V, Shaders.quadF(false))
     private val quadExternal = Program(Shaders.QUAD_V, Shaders.quadF(true))
@@ -124,10 +160,12 @@ class Scene(
     private val scan = Panel(pitch = -11f, dist = 1.6f).apply { pop = true }
     /** Small menu that opens above the hand when the palm faces the user. */
     private val wrist = Panel(dist = 1.2f).apply { pop = true }
+    /** Confirmation panel displayed before sensitive AI or destructive gesture actions run. */
+    private val confirmPanel = Panel(pitch = -2f, dist = 1.55f).apply { pop = true }
     /** Distance of the home view (app library) from the eyes, in meters. */
     private val HOME_DIST = 1.8f
     /** Reused per-frame arrays and lists: the frame loop should not allocate. */
-    private val framePanels = arrayOf(home, tabs, status, hud, toast, scan, wrist)
+    private val framePanels = arrayOf(home, tabs, status, hud, toast, scan, wrist, confirmPanel)
     private val homeUi = arrayOf(home, tabs, status)
     private val drawPrograms = arrayOf(quad, quadExternal)
     private val panelList = ArrayList<Panel>()
@@ -193,6 +231,31 @@ class Scene(
     private val inertiaStep = FloatArray(2)
     private val twoHand = TwoHandTransform()
     private val customGestures = CustomGestureClassifier()
+    val gestureRegistry = GestureRegistry()
+    private val tipFilter = OneEuroFilter2D()
+    private val filteredTipScratch = FloatArray(2)
+    private var handLeftFrame: HandFrame? = null
+    private var handRightFrame: HandFrame? = null
+    private var handLeftSeenAt = 0L
+    private var handRightSeenAt = 0L
+    private var gestureEditIdx = 0
+    private var buttonEditIdx = 0
+    private var interactionProfiles: MutableList<InteractionProfile> = mutableListOf()
+    private var pendingConfirm: (() -> Unit)? = null
+    private var lastTurnYaw = Float.NaN
+    private var lastTouching = false
+    private var vignetteCur = 0f
+    private var controllerBiasYaw = 0f
+    private var controllerBiasPitch = 0f
+    private var controllerActiveUntil = 0L
+    private val editableGestures = listOf(
+        GestureType.PEACE_SIGN, GestureType.FIST, GestureType.LONG_HOLD_FIST,
+        GestureType.OPEN_PALM, GestureType.LONG_HOLD_PALM, GestureType.THUMBS_UP,
+        GestureType.POINTING, GestureType.SWIPE_LEFT, GestureType.SWIPE_RIGHT,
+        GestureType.SWIPE_UP, GestureType.SWIPE_DOWN, GestureType.CIRCLE_CW,
+        GestureType.CIRCLE_CCW, GestureType.TWO_HAND_SPREAD, GestureType.TWO_HAND_CLOSE,
+        GestureType.TWO_HAND_FRAME, GestureType.CUSTOM_1, GestureType.CUSTOM_2, GestureType.CUSTOM_3,
+    )
     private var hand2Seen = false
     private var hand2Pressed = false
     private val hand2Tips = FloatArray(10)
@@ -295,7 +358,8 @@ class Scene(
     init {
         for (i in thumbnails.indices) if (Environment.isValid(i) && i != Environment.CAMERA) thumbnails[i] = environment.thumbnail(i)
         applyKeyboardPrefs()
-        fingerTap.configure(gestureParams.tapFire, gestureParams.tapRelease, gestureParams.tapArm)
+        loadInteractionProfiles()
+        syncGesturePrefs()
         environment.select(prefs.environment)
         PcStreamProtocol.parseAddress(prefs.pcAddress)?.let { (h, p) -> pcHost = h; pcPort = p }
         buildTabs()
@@ -314,7 +378,278 @@ class Scene(
     private fun syncGesturePrefs() {
         gestureParams = prefs.gestureParams()
         fingerTap.configure(gestureParams.tapFire, gestureParams.tapRelease, gestureParams.tapArm)
+        val hc = prefs.handTrackingConfig()
+        tipFilter.configure(hc.oneEuroMinCutoff, hc.oneEuroBeta)
+        gestureRegistry.holdMs = prefs.gestureHoldMs.toLong()
+        gestureRegistry.cooldownMs = prefs.gestureCooldownMs.toLong()
+        gestureRegistry.minConfidence = hc.gestureMinConfidence
+        gestureRegistry.sensitivity = prefs.gestureSensitivityPct / 100f
         host.gestureParamsChanged()
+    }
+
+    private fun loadInteractionProfiles() {
+        val raw = prefs.interactionProfilesJson
+        val parsed = if (raw.isNotBlank()) ProfileStore.importJson(raw).getOrNull()?.profiles else null
+        interactionProfiles = if (!parsed.isNullOrEmpty()) parsed.toMutableList() else ProfileStore.builtIns().toMutableList()
+        interactionProfiles.firstOrNull { it.id == prefs.activeProfileId }?.let { active ->
+            gestureRegistry.bindings.clear()
+            gestureRegistry.bindings.putAll(active.gestureBindings)
+            gestureRegistry.templates.clear()
+            active.gestureTemplates.forEach { t -> gestureRegistry.templates[t.slot] = t }
+        }
+    }
+
+    fun persistProfiles() {
+        val activeId = prefs.activeProfileId
+        val idx = interactionProfiles.indexOfFirst { it.id == activeId }
+        if (idx >= 0) {
+            interactionProfiles[idx] = snapshotCurrentProfile(interactionProfiles[idx])
+        }
+        prefs.interactionProfilesJson = ProfileStore.exportJson(interactionProfiles, activeId)
+    }
+
+    private fun snapshotCurrentProfile(base: InteractionProfile): InteractionProfile = base.copy(
+        theme = com.loomis.stream.config.UiTheme(
+            preset = UiThemePreset.entries[prefs.uiThemePreset.coerceIn(0, UiThemePreset.entries.lastIndex)],
+            panelTransparency = prefs.panelTransparencyPct / 100f,
+            borderStyle = BorderStyle.entries[prefs.windowBorderStyle.coerceIn(0, BorderStyle.entries.lastIndex)],
+            windowSizePreset = WindowSizePreset.entries[prefs.windowSizePreset.coerceIn(0, WindowSizePreset.entries.lastIndex)],
+        ),
+        pointer = com.loomis.stream.config.PointerStyle(
+            reticle = ReticleShape.entries[prefs.reticleShape.coerceIn(0, ReticleShape.entries.lastIndex)],
+            laserEnabled = prefs.laserEnabled,
+            colorPreset = UiThemePreset.entries[prefs.laserColorPreset.coerceIn(0, UiThemePreset.entries.lastIndex)],
+            thickness = prefs.pointerThicknessPct / 100f,
+            sensitivity = prefs.pointerSensitivityPct / 100f,
+        ),
+        comfort = com.loomis.stream.config.ComfortSettings(
+            turnMode = TurnMode.entries[prefs.turnMode.coerceIn(0, TurnMode.entries.lastIndex)],
+            snapAngleDeg = prefs.snapTurnDeg,
+            smoothTurnDegPerSec = prefs.smoothTurnDegPerSec,
+            vignetteStrength = prefs.vignettePct / 100f,
+            defaultDistanceM = prefs.defaultDistanceCm / 100f,
+            anchorMode = WindowAnchorMode.entries[prefs.windowAnchorMode.coerceIn(0, WindowAnchorMode.entries.lastIndex)],
+            motionSensitivity = prefs.motionSensitivityPct / 100f,
+            lensMm = prefs.lensMm,
+        ),
+        handConfig = prefs.handTrackingConfig(),
+        gestureBindings = LinkedHashMap(gestureRegistry.bindings),
+        gestureTemplates = gestureRegistry.templates.values.toList(),
+        keyboardTheme = prefs.kbTheme,
+        keyboardLayout = prefs.kbLayout,
+        keyboardScalePct = prefs.kbScalePct,
+        defaultCurvePct = prefs.defaultCurvePct,
+        defaultOpacityPct = prefs.defaultOpacityPct,
+        defaultDpi = prefs.defaultDpi,
+    )
+
+    fun applyInteractionProfile(p: InteractionProfile) {
+        prefs.activeProfileId = p.id
+        prefs.uiThemePreset = p.theme.preset.ordinal
+        prefs.panelTransparencyPct = (p.theme.panelTransparency * 100f).toInt()
+        prefs.windowBorderStyle = p.theme.borderStyle.ordinal
+        prefs.windowSizePreset = p.theme.windowSizePreset.ordinal
+        prefs.reticleShape = p.pointer.reticle.ordinal
+        prefs.laserEnabled = p.pointer.laserEnabled
+        prefs.laserColorPreset = p.pointer.colorPreset.ordinal
+        prefs.pointerThicknessPct = (p.pointer.thickness * 100f).toInt()
+        prefs.pointerSensitivityPct = (p.pointer.sensitivity * 100f).toInt()
+        prefs.turnMode = p.comfort.turnMode.ordinal
+        prefs.snapTurnDeg = p.comfort.snapAngleDeg
+        prefs.smoothTurnDegPerSec = p.comfort.smoothTurnDegPerSec
+        prefs.vignettePct = (p.comfort.vignetteStrength * 100f).toInt()
+        prefs.defaultDistanceCm = (p.comfort.defaultDistanceM * 100f).toInt()
+        prefs.windowAnchorMode = p.comfort.anchorMode.ordinal
+        prefs.motionSensitivityPct = (p.comfort.motionSensitivity * 100f).toInt()
+        prefs.lensMm = p.comfort.lensMm
+        prefs.handSensitivityPct = (p.handConfig.sensitivity * 100f).toInt()
+        prefs.handMinConfPct = (p.handConfig.minDetectionConfidence * 100f).toInt()
+        prefs.handSmoothCutoffPct = (p.handConfig.oneEuroMinCutoff * 100f).toInt()
+        prefs.handSmoothBetaPct = (p.handConfig.oneEuroBeta * 100f).toInt()
+        prefs.handLowLightBoost = p.handConfig.lowLightBoost
+        prefs.handPinchBiasPct = (p.handConfig.pinchScaleBias * 100f).toInt()
+        prefs.handRecoveryFrames = p.handConfig.recoveryHoldFrames
+        prefs.kbTheme = p.keyboardTheme
+        prefs.kbLayout = p.keyboardLayout
+        prefs.kbScalePct = p.keyboardScalePct
+        prefs.defaultCurvePct = p.defaultCurvePct
+        prefs.defaultOpacityPct = p.defaultOpacityPct
+        prefs.defaultDpi = p.defaultDpi
+        prefs.gameModeEnabled = p.kind == ProfileKind.GAMING
+        gestureRegistry.bindings.clear()
+        gestureRegistry.bindings.putAll(p.gestureBindings)
+        gestureRegistry.templates.clear()
+        p.gestureTemplates.forEach { gestureRegistry.templates[it.slot] = it }
+        val mode = WindowAnchorMode.entries[prefs.windowAnchorMode.coerceIn(0, WindowAnchorMode.entries.lastIndex)]
+        val border = BorderStyle.entries[prefs.windowBorderStyle.coerceIn(0, BorderStyle.entries.lastIndex)]
+        windows.forEach { it.anchorMode = mode; it.borderStyle = border }
+        applyKeyboardPrefs()
+        syncGesturePrefs()
+        host.controllerConfigChanged()
+        host.settingsChanged()
+        toast("Profile: ${p.name}")
+        if (homeVisible) buildHome()
+    }
+
+    /** Called on GL thread from GamepadManager each frame with calibrated stick deltas. */
+    fun applyControllerFrame(out: ControllerFrameOutput) {
+        if (!out.hasMotion) return
+        val now = SystemClock.uptimeMillis()
+        val pSens = prefs.pointerSensitivityPct / 100f
+        if (out.pointerDx != 0f || out.pointerDy != 0f) {
+            controllerBiasYaw = (controllerBiasYaw - out.pointerDx * 85f * pSens).coerceIn(-65f, 65f)
+            controllerBiasPitch = (controllerBiasPitch + out.pointerDy * 85f * pSens).coerceIn(-55f, 55f)
+            controllerActiveUntil = now + 2600L
+        }
+        if (out.scrollX != 0f || out.scrollY != 0f) {
+            onScroll(out.scrollX * 5.0f, out.scrollY * 6.0f)
+        }
+        if (out.turnDelta != 0f) {
+            val turnMode = TurnMode.entries[prefs.turnMode.coerceIn(0, TurnMode.entries.lastIndex)]
+            if (turnMode == TurnMode.SMOOTH) {
+                host.virtualTurn(out.turnDelta * prefs.smoothTurnDegPerSec)
+            } else if (abs(out.turnDelta) > 0.008f) {
+                host.virtualTurn((if (out.turnDelta > 0f) 1f else -1f) * prefs.snapTurnDeg)
+            }
+        }
+        val win = focused?.takeIf { !it.closed && !homeVisible }
+        if (win != null && (out.moveWindowX != 0f || out.moveWindowY != 0f)) {
+            place(win, win.panel.targetYaw + out.moveWindowX * 48f, (win.panel.targetPitch + out.moveWindowY * 32f).coerceIn(-55f, 55f), win.distance, snap = false)
+        }
+    }
+
+    /** Executes any discrete gesture or controller action, showing an in-VR confirmation for sensitive ones. */
+    fun executeInputAction(action: VrInputAction, down: Boolean = true, bypassConfirm: Boolean = false) {
+        if (action == VrInputAction.NONE) return
+        if (action == VrInputAction.CLICK) {
+            if (down) press() else release()
+            return
+        }
+        if (!down) return
+        if (action.sensitive && !bypassConfirm) {
+            requestConfirm("Confirm: ${action.label}?") { executeInputAction(action, down = true, bypassConfirm = true) }
+            return
+        }
+        host.controllerHaptic(18L)
+        when (action) {
+            VrInputAction.BACK -> onBack()
+            VrInputAction.HOME -> onHome()
+            VrInputAction.OPEN_APP -> apps.firstOrNull()?.let { open(it); toast("Opening ${it.label}") } ?: toast("No apps found")
+            VrInputAction.CLOSE_WINDOW -> focused?.takeIf { !it.closed }?.let { close(it); toast("Closed ${it.title}") } ?: toast("No window open")
+            VrInputAction.CLOSE_ALL -> { closeAll(); toast("Closed all windows") }
+            VrInputAction.SWITCH_WINDOW -> {
+                if (windows.size <= 1) toast("Only one window open")
+                else {
+                    val idx = windows.indexOfFirst { it === focused }
+                    val next = windows[(idx + 1) % windows.size]
+                    focus(next)
+                    toast("Focused: ${next.title}")
+                }
+            }
+            VrInputAction.RESIZE_LARGER -> focused?.takeIf { !it.closed }?.let { resize(it, 0.2f) }
+            VrInputAction.RESIZE_SMALLER -> focused?.takeIf { !it.closed }?.let { resize(it, -0.2f) }
+            VrInputAction.MOVE_WINDOW_LEFT -> focused?.takeIf { !it.closed }?.let { place(it, it.panel.targetYaw + 14f, it.panel.targetPitch, it.distance, snap = false) }
+            VrInputAction.MOVE_WINDOW_RIGHT -> focused?.takeIf { !it.closed }?.let { place(it, it.panel.targetYaw - 14f, it.panel.targetPitch, it.distance, snap = false) }
+            VrInputAction.ARRANGE_ARC -> applyFormation(SnapFormation.ARC)
+            VrInputAction.SAVE_WORKSPACE -> saveCurrentPreset()
+            VrInputAction.NEXT_ENVIRONMENT -> {
+                val valid = buildList {
+                    add(Environment.CAMERA)
+                    for (k in Environment.PHOTO_BASE..Environment.MAX_KIND) if (Environment.isValid(k)) add(k)
+                    if (prefs.customEnvUri.isNotEmpty()) {
+                        add(if (prefs.customEnvIsVideo) Environment.CUSTOM_VIDEO else Environment.CUSTOM_PHOTO)
+                    }
+                }
+                val cur = valid.indexOf(prefs.environment).coerceAtLeast(0)
+                val next = valid[(cur + 1) % valid.size]
+                prefs.environment = next
+                environment.select(next)
+                host.settingsChanged()
+                toast("Environment changed")
+            }
+            VrInputAction.TOGGLE_AI -> { show(Tab.AI); setHome(true) }
+            VrInputAction.VOICE_AI -> host.aiVoiceToggle()
+            VrInputAction.SCAN_OCR -> host.aiScanOcr()
+            VrInputAction.DESCRIBE_SCENE -> host.aiDescribeScene()
+            VrInputAction.TAKE_SCREENSHOT -> host.takeScreenshot()
+            VrInputAction.MEDIA_PLAY_PAUSE, VrInputAction.MEDIA_NEXT, VrInputAction.MEDIA_PREV -> {
+                val msg = host.mediaAction(action)
+                if (msg.isNotEmpty()) toast(msg)
+            }
+            VrInputAction.VOLUME_UP -> toast("Volume ${host.volume(1)}")
+            VrInputAction.VOLUME_DOWN -> toast("Volume ${host.volume(-1)}")
+            VrInputAction.TOGGLE_GAME_MODE -> {
+                prefs.gameModeEnabled = !prefs.gameModeEnabled
+                if (prefs.gameModeEnabled) {
+                    interactionProfiles.firstOrNull { it.kind == ProfileKind.GAMING }?.let(::applyInteractionProfile)
+                } else {
+                    interactionProfiles.firstOrNull { it.kind == ProfileKind.PRODUCTIVITY }?.let(::applyInteractionProfile)
+                }
+            }
+            VrInputAction.TOGGLE_KEYBOARD -> toggleKeyboard()
+            VrInputAction.RECENTER -> { controllerBiasYaw = 0f; controllerBiasPitch = 0f; host.recenter() }
+            VrInputAction.SNAP_TURN_LEFT -> host.virtualTurn(prefs.snapTurnDeg.toFloat())
+            VrInputAction.SNAP_TURN_RIGHT -> host.virtualTurn(-prefs.snapTurnDeg.toFloat())
+            else -> Unit
+        }
+    }
+
+    private fun requestConfirm(message: String, onApprove: () -> Unit) {
+        pendingConfirm = onApprove
+        confirmPanel.visible = true
+        confirmPanel.targetYaw = headYaw()
+        confirmPanel.targetPitch = 0f
+        confirmPanel.rebuild {
+            confirmPanel.add(Element(0f, 0f, 1.05f, 0.36f, Shaders.GLASS).apply { radius = 0.06f; color = floatArrayOf(0.08f, 0.09f, 0.14f, 0.65f) })
+            label(confirmPanel, message, 0f, 0.08f, 0.040f, 700, 34f).z = 0.008f
+            confirmPanel.add(Element(-0.22f, -0.075f, 0.36f, 0.095f, Shaders.SOLID).apply {
+                radius = 0.047f; color = floatArrayOf(0.92f, 0.30f, 0.34f, 0.92f)
+                onClick = {
+                    val run = pendingConfirm
+                    pendingConfirm = null
+                    confirmPanel.visible = false
+                    run?.invoke()
+                }
+            })
+            label(confirmPanel, "Confirm", -0.22f, -0.075f, 0.036f, 650, 14f).z = 0.01f
+            confirmPanel.add(Element(0.22f, -0.075f, 0.36f, 0.095f, Shaders.SOLID).apply {
+                radius = 0.047f; color = floatArrayOf(1f, 1f, 1f, 0.18f)
+                onClick = { pendingConfirm = null; confirmPanel.visible = false }
+            })
+            label(confirmPanel, "Cancel", 0.22f, -0.075f, 0.036f, 600, 14f).z = 0.01f
+        }
+        confirmPanel.settle()
+    }
+
+    /** Full dual-hand callback emitted by CameraFeed (handles Left/Right poses, swipes, circles, two-hand & recording). */
+    fun onHandFrame(frame: HandFrame) {
+        if (!prefs.aiCustomGestures && !gestureRegistry.isRecording) return
+        if (scanning) return
+        val wasRecording = gestureRegistry.isRecording
+        if (frame.side == HandSide.LEFT) { handLeftFrame = frame; handLeftSeenAt = frame.timestampMs }
+        else { handRightFrame = frame; handRightSeenAt = frame.timestampMs }
+
+        val ev = gestureRegistry.update(frame)
+        if (wasRecording && !gestureRegistry.isRecording) {
+            persistProfiles()
+            toast("Saved custom gesture template")
+            if (homeVisible) buildHome()
+            return
+        }
+        if (ev != null && ev.action != VrInputAction.NONE) {
+            toast("Gesture: ${ev.type.label} → ${ev.action.label}")
+            executeInputAction(ev.action, down = true)
+            return
+        }
+        val lf = handLeftFrame
+        val rf = handRightFrame
+        if (lf != null && rf != null && kotlin.math.abs(frame.timestampMs - handLeftSeenAt) < 180L && kotlin.math.abs(frame.timestampMs - handRightSeenAt) < 180L) {
+            val two = gestureRegistry.updateTwoHands(lf, rf)
+            if (two != null && two.action != VrInputAction.NONE) {
+                toast("Two-hand: ${two.type.label} → ${two.action.label}")
+                executeInputAction(two.action, down = true)
+            }
+        }
     }
 
     private fun handleTrackpadMove(dx: Float, dy: Float) {
@@ -486,7 +821,12 @@ class Scene(
     }
 
     /** Executes a typed [VrCommand] emitted by voice commands, Qwen3 local AI, or cloud AI. */
-    fun executeAiCommand(cmd: VrCommand): String = when (cmd) {
+    fun executeAiCommand(cmd: VrCommand, confirmed: Boolean = false): String {
+        if (cmd.requiresConfirmation && !confirmed) {
+            requestConfirm("AI requests: ${cmd.javaClass.simpleName}. Run?") { executeAiCommand(cmd, confirmed = true) }
+            return "Waiting for VR confirmation"
+        }
+        return when (cmd) {
         is VrCommand.OpenApp -> {
             val q = cmd.query.trim().lowercase()
             val match = apps.firstOrNull { it.label.equals(q, true) }
@@ -596,6 +936,45 @@ class Scene(
             prefs.aiPrivateMode = cmd.enabled
             "Private mode ${if (cmd.enabled) "on (offline only)" else "off"}"
         }
+        is VrCommand.SwitchProfile -> {
+            val q = cmd.name.trim().lowercase()
+            val match = interactionProfiles.firstOrNull { it.id.equals(q, true) || it.name.lowercase().contains(q) }
+            if (match != null) { applyInteractionProfile(match); "Switched profile to ${match.name}" }
+            else "No profile matching \"${cmd.name}\""
+        }
+        VrCommand.ToggleGameMode -> {
+            executeInputAction(VrInputAction.TOGGLE_GAME_MODE, down = true)
+            if (prefs.gameModeEnabled) "Game mode activated" else "Game mode off"
+        }
+        VrCommand.TakeScreenshot -> { host.takeScreenshot(); "Capturing screenshot…" }
+        is VrCommand.MediaAction -> { host.mediaAction(cmd.action).ifEmpty { cmd.action.label } }
+        is VrCommand.SetGestureAction -> {
+            gestureRegistry.setAction(cmd.gesture, cmd.action)
+            persistProfiles()
+            "Mapped ${cmd.gesture.label} to ${cmd.action.label}"
+        }
+        is VrCommand.SetControllerProfile -> {
+            val target = when {
+                cmd.name.contains("gam", true) -> ProfileKind.GAMING
+                cmd.name.contains("mov", true) || cmd.name.contains("med", true) -> ProfileKind.MOVIES
+                else -> ProfileKind.PRODUCTIVITY
+            }
+            val match = interactionProfiles.firstOrNull { it.kind == target }
+            if (match != null) { applyInteractionProfile(match); "Applied ${match.name} controller setup" }
+            else "Controller profile not found"
+        }
+        VrCommand.RecommendSetup -> {
+            val (kind, reason) = host.aiRecommendProfile()
+            toast("Recommended: ${kind.label}")
+            "Recommended ${kind.label}: $reason"
+        }
+        VrCommand.ResetProfiles -> {
+            interactionProfiles = ProfileStore.builtIns().toMutableList()
+            applyInteractionProfile(interactionProfiles.first { it.kind == ProfileKind.PRODUCTIVITY })
+            persistProfiles()
+            "Profiles reset to defaults"
+        }
+    }
     }
 
     private fun buildAi() {
@@ -783,27 +1162,33 @@ class Scene(
     }
 
     private fun buildSettings() {
-        val w = 1.44f
-        val barY = 0.56f
+        val w = 1.48f
+        val barTopY = 0.62f
+        val barBotY = 0.505f
         val pages = SettingsPage.entries
-        val chipW = (w - 0.12f) / pages.size
-        // Segmented sub-tab bar at the top of Settings keeps every section clean and readable.
-        home.add(Element(0f, barY, w, 0.11f, Shaders.GLASS).apply { radius = 0.055f; color = floatArrayOf(0f, 0f, 0f, 0.1f) })
+        val perRow = 6
+        val chipW = (w - 0.10f) / perRow
+        // Two-row glass sub-tab strip keeps all 12 customization pages crisp and legible in VR.
+        home.add(Element(0f, (barTopY + barBotY) * 0.5f, w, 0.215f, Shaders.GLASS).apply { radius = 0.055f; color = floatArrayOf(0f, 0f, 0f, 0.12f) })
+        val themePreset = UiThemePreset.entries[prefs.uiThemePreset.coerceIn(0, UiThemePreset.entries.lastIndex)]
         pages.forEachIndexed { idx, sp ->
-            val cx = (idx - (pages.size - 1) / 2f) * chipW
+            val r = idx / perRow
+            val c = idx % perRow
+            val cx = (c - (perRow - 1) / 2f) * chipW
+            val cy = if (r == 0) barTopY else barBotY
             val sel = sp == settingsPage
-            home.add(Element(cx, barY, chipW - 0.016f, 0.084f, Shaders.SOLID).apply {
-                radius = 0.042f
-                color = floatArrayOf(1f, 1f, 1f, if (sel) 0.28f else 0f)
+            home.add(Element(cx, cy, chipW - 0.014f, 0.082f, Shaders.SOLID).apply {
+                radius = 0.041f
+                color = if (sel) floatArrayOf(themePreset.r, themePreset.g, themePreset.b, 0.42f) else floatArrayOf(1f, 1f, 1f, 0f)
                 onClick = { settingsPage = sp; buildHome() }
             })
-            label(home, sp.label, cx, barY, 0.036f, if (sel) 700 else 550, 12f).z = 0.006f
+            label(home, sp.label, cx, cy, 0.032f, if (sel) 700 else 550, 10f).z = 0.006f
         }
 
         val rows = 9
-        val rowH = 0.110f
+        val rowH = 0.106f
         val cardH = rows * rowH + 0.08f
-        val cardY = -0.05f
+        val cardY = -0.105f
         home.add(Element(0f, cardY, w, cardH, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
         var index = 0
         fun rowY() = cardY + ((rows - 1) / 2f - index++) * rowH
@@ -893,14 +1278,157 @@ class Scene(
             }
             SettingsPage.HANDS -> {
                 stepper("Pinch close", "${prefs.pinchClosePct}%") { prefs.pinchClosePct += it * 2; syncGesturePrefs() }
-                stepper("Pinch open", "${prefs.pinchOpenPct}%") { prefs.pinchOpenPct += it * 2; syncGesturePrefs() }
                 stepper("Tap depth", "${prefs.tapFireMm} mm") { prefs.tapFireMm += it * 3; syncGesturePrefs() }
-                stepper("Gaze dwell", String.format(Locale.US, "%.1fs", prefs.dwellMs / 1000f)) { prefs.dwellMs += it * 100; syncGesturePrefs() }
                 stepper("Hand speed", "${prefs.handSensitivityPct}%") { prefs.handSensitivityPct += it * 10; syncGesturePrefs() }
-                toggle("Inertia scrolling", prefs.inertiaScroll) { prefs.inertiaScroll = it; syncGesturePrefs() }
+                stepper("Min confidence", "${prefs.handMinConfPct}%") { prefs.handMinConfPct += it * 5; syncGesturePrefs() }
+                stepper("1-Euro smooth", String.format(Locale.US, "%.1fHz", prefs.handSmoothCutoffPct / 100f)) { prefs.handSmoothCutoffPct += it * 20; syncGesturePrefs() }
+                toggle("Low-light boost (luma ${host.handLuma().toInt()})", prefs.handLowLightBoost) { prefs.handLowLightBoost = it; syncGesturePrefs() }
                 toggle("Two-hand resize & rotate", prefs.twoHandResize) { prefs.twoHandResize = it; syncGesturePrefs() }
+                toggle("Inertia scroll", prefs.inertiaScroll) { prefs.inertiaScroll = it; syncGesturePrefs() }
+                actionRow(listOf(
+                    "Calibrate pinch" to { toast(host.handCalibrationToggle()) },
+                    "Reset hands" to { prefs.resetGestures(); syncGesturePrefs(); changed() },
+                ))
+            }
+            SettingsPage.GESTURES -> {
+                toggle("Enable custom gestures", prefs.aiCustomGestures) { prefs.aiCustomGestures = it }
+                stepper("Hold time", "${prefs.gestureHoldMs}ms") { prefs.gestureHoldMs += it * 60; syncGesturePrefs() }
+                stepper("Cooldown", "${prefs.gestureCooldownMs}ms") { prefs.gestureCooldownMs += it * 100; syncGesturePrefs() }
+                stepper("Sensitivity", "${prefs.gestureSensitivityPct}%") { prefs.gestureSensitivityPct += it * 10; syncGesturePrefs() }
+                val g = editableGestures[gestureEditIdx.coerceIn(0, editableGestures.lastIndex)]
+                val actions = VrInputAction.entries
+                val curAct = gestureRegistry.actionFor(g)
+                stepper("Gesture", g.label) { gestureEditIdx = (gestureEditIdx + it + editableGestures.size) % editableGestures.size }
+                stepper("Action", curAct.label) {
+                    val next = (curAct.ordinal + it + actions.size) % actions.size
+                    gestureRegistry.setAction(g, actions[next])
+                    persistProfiles()
+                }
+                val slot = when {
+                    g == GestureType.CUSTOM_1 || g == GestureType.CUSTOM_2 || g == GestureType.CUSTOM_3 -> g
+                    else -> GestureType.CUSTOM_1
+                }
+                val yInfo = rowY()
+                label(home, if (gestureRegistry.isRecording) "Hold pose in view to record…" else "Saved templates: ${gestureRegistry.templates.size}/3", 0f, yInfo, 0.035f, 550, 42f, alpha = 0.82f).z = 0.005f
+                actionRow(listOf(
+                    (if (gestureRegistry.isRecording) "Cancel rec" else "Record ${slot.label}") to {
+                        if (gestureRegistry.isRecording) gestureRegistry.cancelRecording()
+                        else { gestureRegistry.startRecording(slot, slot.label); toast("Hold hand pose in view…") }
+                        changed()
+                    },
+                    "AI suggest" to { host.aiSuggestMapping("VR window control & browsing"); show(Tab.AI) },
+                ))
+            }
+            SettingsPage.GAMEPAD -> {
+                val yStat = rowY()
+                label(home, host.controllerStatus().lineSequence().firstOrNull() ?: "No controller", 0f, yStat, 0.033f, 600, 48f).z = 0.005f
+                val roles = StickRole.entries
+                stepper("Left stick", roles[prefs.controllerLeftStickRole.coerceIn(0, roles.lastIndex)].label) {
+                    prefs.controllerLeftStickRole = (prefs.controllerLeftStickRole + it + roles.size) % roles.size; host.controllerConfigChanged()
+                }
+                stepper("Right stick", roles[prefs.controllerRightStickRole.coerceIn(0, roles.lastIndex)].label) {
+                    prefs.controllerRightStickRole = (prefs.controllerRightStickRole + it + roles.size) % roles.size; host.controllerConfigChanged()
+                }
+                stepper("Deadzone L/R", "${prefs.controllerLeftDeadzonePct}/${prefs.controllerRightDeadzonePct}%") {
+                    prefs.controllerLeftDeadzonePct += it * 2; prefs.controllerRightDeadzonePct += it * 2; host.controllerConfigChanged()
+                }
+                stepper("Stick sens", "${prefs.controllerSensitivityPct}%") {
+                    prefs.controllerSensitivityPct += it * 10; host.controllerConfigChanged()
+                }
+                toggle("Invert right Y", prefs.controllerInvertRightY) { prefs.controllerInvertRightY = it; host.controllerConfigChanged() }
+                toggle("Controller haptics", prefs.controllerHaptics) { prefs.controllerHaptics = it; host.controllerConfigChanged(); if (it) host.controllerHaptic(35L) }
+                val preview = host.controllerPreview()
+                val yCal = rowY()
+                label(home, preview.ifEmpty { "Move sticks to inspect calibration" }, 0f, yCal, 0.030f, 500, 50f, alpha = 0.80f).z = 0.005f
+                actionRow(listOf(
+                    "Test rumble" to { host.controllerHaptic(55L) },
+                    "AI mapping" to { host.aiSuggestMapping("controller gaming & media"); show(Tab.AI) },
+                ))
+            }
+            SettingsPage.COMFORT -> {
+                val turns = TurnMode.entries
+                stepper("Turn mode", turns[prefs.turnMode.coerceIn(0, turns.lastIndex)].label) {
+                    prefs.turnMode = (prefs.turnMode + it + turns.size) % turns.size
+                }
+                stepper("Snap angle", "${prefs.snapTurnDeg}°") { prefs.snapTurnDeg += it * 15 }
+                stepper("Smooth speed", "${prefs.smoothTurnDegPerSec}°/s") { prefs.smoothTurnDegPerSec += it * 15 }
+                stepper("Vignette", "${prefs.vignettePct}%") { prefs.vignettePct += it * 10 }
+                stepper("Distance", String.format(Locale.US, "%.1fm", prefs.defaultDistanceCm / 100f)) { prefs.defaultDistanceCm += it * 20 }
+                val anchors = WindowAnchorMode.entries
+                stepper("Window mode", anchors[prefs.windowAnchorMode.coerceIn(0, anchors.lastIndex)].label) {
+                    val next = (prefs.windowAnchorMode + it + anchors.size) % anchors.size
+                    prefs.windowAnchorMode = next
+                    val m = anchors[next]
+                    windows.forEach { it.anchorMode = m }
+                }
+                stepper("Motion sens", "${prefs.motionSensitivityPct}%") { prefs.motionSensitivityPct += it * 10 }
+                stepper("FOV (lens)", "${100 * 42 / prefs.lensMm}%") { prefs.lensMm -= it * 2 }
+                actionRow(listOf("Recenter" to { host.recenter() }, "Screenshot" to { host.takeScreenshot() }))
+            }
+            SettingsPage.POINTER -> {
+                val shapes = ReticleShape.entries
+                stepper("Reticle shape", shapes[prefs.reticleShape.coerceIn(0, shapes.lastIndex)].label) {
+                    prefs.reticleShape = (prefs.reticleShape + it + shapes.size) % shapes.size
+                }
+                toggle("Show laser beam", prefs.laserEnabled) { prefs.laserEnabled = it }
+                val colors = UiThemePreset.entries
+                stepper("Pointer color", colors[prefs.laserColorPreset.coerceIn(0, colors.lastIndex)].label) {
+                    prefs.laserColorPreset = (prefs.laserColorPreset + it + colors.size) % colors.size
+                }
+                stepper("Thickness", "${prefs.pointerThicknessPct}%") { prefs.pointerThicknessPct += it * 15 }
+                stepper("Sensitivity", "${prefs.pointerSensitivityPct}%") { prefs.pointerSensitivityPct += it * 10 }
+                toggle("Gaze to select", prefs.dwell) { prefs.dwell = it }
+                toggle("Pointer follows hand", prefs.handPointer) { prefs.handPointer = it }
                 toggle("Air-drag anywhere", prefs.airDrag) { prefs.airDrag = it; syncGesturePrefs() }
-                actionRow(listOf("Reset hand tuning" to { prefs.resetGestures(); syncGesturePrefs(); changed() }))
+            }
+            SettingsPage.THEME -> {
+                val themes = UiThemePreset.entries
+                stepper("Accent theme", themes[prefs.uiThemePreset.coerceIn(0, themes.lastIndex)].label) {
+                    prefs.uiThemePreset = (prefs.uiThemePreset + it + themes.size) % themes.size
+                }
+                val borders = BorderStyle.entries
+                stepper("Window border", borders[prefs.windowBorderStyle.coerceIn(0, borders.lastIndex)].label) {
+                    val next = (prefs.windowBorderStyle + it + borders.size) % borders.size
+                    prefs.windowBorderStyle = next
+                    val b = borders[next]
+                    windows.forEach { it.borderStyle = b }
+                }
+                stepper("Transparency", "${prefs.panelTransparencyPct}%") { prefs.panelTransparencyPct += it * 5 }
+                val sizes = WindowSizePreset.entries
+                stepper("Size preset", sizes[prefs.windowSizePreset.coerceIn(0, sizes.lastIndex)].label) {
+                    val next = (prefs.windowSizePreset + it + sizes.size) % sizes.size
+                    prefs.windowSizePreset = next
+                    val sc = sizes[next].scale
+                    focused?.takeIf { !it.closed }?.let { it.size = sc; buildWindow(it) }
+                }
+                val kbThemes = KeyboardTheme.entries
+                stepper("Keyboard theme", kbThemes[prefs.kbTheme.coerceIn(0, kbThemes.lastIndex)].label) {
+                    prefs.kbTheme = (prefs.kbTheme + it + kbThemes.size) % kbThemes.size; applyKeyboardPrefs()
+                }
+                stepper("Env brightness", "${prefs.envBrightness}%") {
+                    prefs.envBrightness += it * 10; environment.brightness = prefs.envBrightness / 100f
+                }
+                toggle("Perf & thermal HUD", prefs.perfHud) { prefs.perfHud = it }
+                toggle("Game mode", prefs.gameModeEnabled) { executeInputAction(VrInputAction.TOGGLE_GAME_MODE, true) }
+            }
+            SettingsPage.PROFILES -> {
+                val activeName = interactionProfiles.firstOrNull { it.id == prefs.activeProfileId }?.name ?: "Productivity"
+                val yHead = rowY()
+                label(home, "Active profile: $activeName", 0f, yHead, 0.040f, 700, 38f).z = 0.005f
+                val chunked = interactionProfiles.take(6).chunked(3)
+                chunked.forEach { row ->
+                    actionRow(row.map { p -> (if (p.id == prefs.activeProfileId) "● ${p.name}" else p.name) to { applyInteractionProfile(p) } })
+                }
+                val (recKind, recWhy) = host.aiRecommendProfile()
+                val yRec = rowY()
+                label(home, "AI tip: ${recKind.label} — $recWhy", 0f, yRec, 0.028f, 500, 52f, alpha = 0.85f).z = 0.005f
+                actionRow(listOf(
+                    "Save current" to { persistProfiles(); toast("Saved $activeName") },
+                    "Apply AI tip" to { interactionProfiles.firstOrNull { it.kind == recKind }?.let(::applyInteractionProfile) },
+                    "Reset all" to { executeAiCommand(VrCommand.ResetProfiles) },
+                ))
+                val yBak = rowY()
+                label(home, "JSON backup & restore: Start screen → Backup & Restore", 0f, yBak, 0.027f, 500, 48f, alpha = 0.72f).z = 0.005f
             }
             SettingsPage.WORKSPACE -> {
                 stepper("Default curve", "${prefs.defaultCurvePct}%") { prefs.defaultCurvePct += it * 15 }
@@ -2327,6 +2855,7 @@ class Scene(
 
     /** Every frame after [setRay]: if a hand is visible, moves the pointer between the fingertips. */
     fun pointWithHand(head: FloatArray, dt: Float, stereo: Boolean, touching: Boolean) {
+        lastTouching = touching
         head.copyInto(headNow)
         if (stereo) {
             headRay[0] = -head[8]; headRay[1] = -head[9]; headRay[2] = -head[10]
@@ -2342,6 +2871,7 @@ class Scene(
         }
         if (handFresh) {
             tipTarget.copyInto(tips)
+            tipFilter.snap(tipTarget[2], tipTarget[3])
             handFresh = false
         }
         // With the keyboard shown the pointer follows the index fingertip, so keys can be touched directly;
@@ -2355,13 +2885,12 @@ class Scene(
             tips[i] += dx * k
             tips[i + 1] += dy * k
         }
-        if (finger) {
-            handNow[0] = tips[2]
-            handNow[1] = tips[3]
-        } else {
-            handNow[0] = (tips[0] + tips[2]) / 2
-            handNow[1] = (tips[1] + tips[3]) / 2
-        }
+        val rawHx = if (finger) tipTarget[2] else (tipTarget[0] + tipTarget[2]) / 2
+        val rawHy = if (finger) tipTarget[3] else (tipTarget[1] + tipTarget[3]) / 2
+        // Adaptive One Euro filter keeps steady aim jitter-free while snapping cleanly during rapid motion.
+        tipFilter.filter(rawHx, rawHy, dt, filteredTipScratch)
+        handNow[0] = filteredTipScratch[0]
+        handNow[1] = filteredTipScratch[1]
         val now = SystemClock.uptimeMillis()
         if (!handPressed) {
             if (closeness < 0.55f) {
@@ -2686,6 +3215,7 @@ class Scene(
         val list = panelList
         list.clear()
         if (wrist.alpha > 0.01f) list.add(wrist)
+        if (confirmPanel.alpha > 0.01f) list.add(confirmPanel)
         if (toast.alpha > 0.01f) list.add(toast)
         if (hud.alpha > 0.01f) list.add(hud)
         if (status.alpha > 0.01f) list.add(status)
@@ -2898,12 +3428,36 @@ class Scene(
             if (hit?.panel === wrist) wristUntil = maxOf(wristUntil, now + 2000)
             if (now > wristUntil || scanning) wrist.visible = false
         }
+        val nowYaw = headYaw()
+        if (!lastTurnYaw.isNaN()) {
+            val yawRate = abs(angle(nowYaw - lastTurnYaw)) / dt.coerceAtLeast(0.004f)
+            val vigTarget = if (prefs.vignettePct <= 0) 0f
+            else ((yawRate - 30f) / 140f).coerceIn(0f, 1f) * (prefs.vignettePct / 100f) * (prefs.motionSensitivityPct / 100f)
+            vignetteCur += (vigTarget.coerceIn(0f, 1f) - vignetteCur) * (1f - exp(-dt * 10f))
+            host.comfortVignette(vignetteCur)
+        }
+        lastTurnYaw = nowYaw
+        if (controllerActiveUntil > now && !handSeen && !lastTouching) {
+            val baseYaw = rayYaw() + controllerBiasYaw
+            val basePitch = (rayPitch() + controllerBiasPitch).coerceIn(-75f, 75f)
+            val yr = rad(baseYaw); val pr = rad(basePitch)
+            ray[0] = -sin(yr) * cos(pr); ray[1] = sin(pr); ray[2] = -cos(yr) * cos(pr)
+            pointerActive = true
+        }
         for (p in framePanels) p.update(ease, eye)
         val kbGrabbed = isDown && pressed?.panel === kb.panel && pressed?.element?.grab == true
         kb.update(dt, ease, eye, if (isDown) pressed?.element else null, kbGrabbed, headYaw(), thermal.level)
         updateIme(now)
         for (wi in 0 until windows.size) {
             val w = windows[wi]
+            val curYaw = headYaw()
+            if (w.anchorMode == WindowAnchorMode.HEAD_RELATIVE && !homeVisible && !scanning) {
+                w.panel.targetYaw = curYaw
+                w.panel.targetPitch = 0f
+            } else if (w.anchorMode == WindowAnchorMode.FOLLOW_HEAD && !homeVisible && !scanning && !(isDown && pressed?.panel === w.panel)) {
+                val diff = angle(curYaw - w.panel.targetYaw)
+                if (abs(diff) > 28f) w.panel.targetYaw = curYaw - (if (diff > 0f) 18f else -18f)
+            }
             w.panel.visible = !homeVisible && !scanning && (cinema == null || cinema === w)
             w.panel.update(if (isDown && pressed?.panel === w.panel) 1f - exp(-dt * 16f) else ease, eye, dt)
             w.updateTexture()
@@ -3154,6 +3708,10 @@ class Scene(
         glUniform1f(program["uAlpha"], alpha)
         glUniform1f(program["uHover"], e.hover)
         glUniform4fv(program["uColor"], 1, e.color, 0)
+        val bStyle = ownerWin?.borderStyle ?: BorderStyle.NONE
+        val th = UiThemePreset.entries[prefs.uiThemePreset.coerceIn(0, UiThemePreset.entries.lastIndex)]
+        glUniform1f(program["uBorderWidth"], if (ownerWin != null) bStyle.widthM else 0f)
+        glUniform4f(program["uBorderColor"], th.r, th.g, th.b, if (bStyle == BorderStyle.GLOW) 0.95f else if (bStyle == BorderStyle.ACCENT) 0.85f else 0.35f)
         val h = hit
         if (h != null && h.element === e) glUniform2f(program["uHit"], h.x, h.y)
         if (e.window != null) {
@@ -3188,22 +3746,62 @@ class Scene(
     private fun drawPointer() {
         if (!pointerActive) return
         val t = (hit?.t ?: 2f) * 0.97f
-        billboard(ray, t)
+        val ptrColor = UiThemePreset.entries[prefs.laserColorPreset.coerceIn(0, UiThemePreset.entries.lastIndex)]
+        val thick = prefs.pointerThicknessPct / 100f
+        val shape = ReticleShape.entries[prefs.reticleShape.coerceIn(0, ReticleShape.entries.lastIndex)]
         if (curProgram != quad.id) {
             quad.use()
             curProgram = quad.id
         }
-        glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
         glUniform1f(quad["uPad"], 0.004f)
         glUniform1f(quad["uHover"], 0f)
         glUniform1f(quad["uCurve"], 0f)
         glUniform1f(quad["uCurveW"], 1f)
-        glUniform1f(quad["uAlpha"], 1f)
-        glUniform4f(quad["uColor"], 1f, 1f, 1f, 0.85f)
-        val size = t * if (isDown) 0.009f else 0.013f
-        glUniform1i(quad["uMode"], Shaders.SOLID)
-        glUniform2f(quad["uSize"], size, size)
-        glUniform1f(quad["uRadius"], size / 2)
+        glUniform1f(quad["uBorderWidth"], 0f)
+        // Optional subtle laser beam when enabled (anchored near lower-right reach position toward target).
+        if (prefs.laserEnabled) {
+            val ox = eye[0] + headNow[0] * 0.16f - headNow[4] * 0.14f - headNow[8] * 0.18f
+            val oy = eye[1] + headNow[1] * 0.16f - headNow[5] * 0.14f - headNow[9] * 0.18f
+            val oz = eye[2] + headNow[2] * 0.16f - headNow[6] * 0.14f - headNow[10] * 0.18f
+            val tx = eye[0] + ray[0] * t
+            val ty = eye[1] + ray[1] * t
+            val tz = eye[2] + ray[2] * t
+            val mx = (ox + tx) * 0.5f; val my = (oy + ty) * 0.5f; val mz = (oz + tz) * 0.5f
+            val dx = tx - ox; val dy = ty - oy; val dz = tz - oz
+            val len = hypot(hypot(dx, dy), dz).coerceAtLeast(0.05f)
+            Matrix.setIdentityM(model, 0)
+            Matrix.translateM(model, 0, mx, my, mz)
+            Matrix.rotateM(model, 0, deg(atan2(dx, dz)), 0f, 1f, 0f)
+            Matrix.rotateM(model, 0, -deg(asin((dy / len).coerceIn(-1f, 1f))), 1f, 0f, 0f)
+            Matrix.rotateM(model, 0, 90f, 1f, 0f, 0f)
+            glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
+            glUniform1i(quad["uMode"], Shaders.SOLID)
+            glUniform1f(quad["uAlpha"], if (isDown) 0.72f else 0.36f)
+            glUniform4f(quad["uColor"], ptrColor.r, ptrColor.g, ptrColor.b, 0.85f)
+            val bw = (0.0028f * thick).coerceIn(0.0012f, 0.008f)
+            glUniform2f(quad["uSize"], bw, len)
+            glUniform1f(quad["uRadius"], bw * 0.5f)
+            drawUnit()
+        }
+        billboard(ray, t)
+        glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
+        glUniform1f(quad["uAlpha"], if (shape == ReticleShape.MINIMAL) 0.55f else 1f)
+        glUniform4f(quad["uColor"], ptrColor.r, ptrColor.g, ptrColor.b, 0.90f)
+        val base = t * (if (isDown) 0.009f else 0.013f) * thick
+        val drawSize = if (shape == ReticleShape.CROSSHAIR || shape == ReticleShape.PLUS) base * 2.2f
+        else if (shape == ReticleShape.RING) base * 1.9f
+        else if (shape == ReticleShape.MINIMAL) base * 0.65f
+        else base
+        val shapeId = when (shape) {
+            ReticleShape.RING -> 1f
+            ReticleShape.CROSSHAIR -> 2f
+            ReticleShape.PLUS -> 3f
+            else -> 0f
+        }
+        glUniform1i(quad["uMode"], Shaders.RETICLE)
+        glUniform1f(quad["uParam"], shapeId)
+        glUniform2f(quad["uSize"], drawSize, drawSize)
+        glUniform1f(quad["uRadius"], drawSize / 2)
         drawUnit()
         // While typing by gaze the hand is ignored: no fingertip marks, no pinch ring, only the gaze dot (and the
         // dwell ring when gaze-to-select is on).

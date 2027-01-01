@@ -27,6 +27,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import com.loomis.stream.ai.AiKeyVault
 import com.loomis.stream.ai.HybridAiEngine
 import com.loomis.stream.ai.VrCommand
+import com.loomis.stream.config.ProfileKind
+import com.loomis.stream.input.ControllerProfile
+import com.loomis.stream.input.GamepadManager
+import com.loomis.stream.input.MediaControl
+import com.loomis.stream.input.ScreenshotHelper
+import com.loomis.stream.input.StickRole
+import com.loomis.stream.input.VrInputAction
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -48,6 +55,13 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     private lateinit var room: Room
     private lateinit var aiVault: AiKeyVault
     private lateinit var ai: HybridAiEngine
+    private lateinit var gamepad: GamepadManager
+    private var handCalibrating = false
+    @Volatile private var virtualYawDeg = 0f
+    @Volatile private var comfortVignetteLevel = 0f
+    @Volatile private var pendingScreenshot = false
+    private val yawTurnM = FloatArray(16)
+    private val virtualHead = FloatArray(16)
     @Volatile private var pendingVisionCallback: ((android.graphics.Bitmap?) -> Unit)? = null
     private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) ai.startVoice() else post { it.toast("Microphone permission needed for Voice AI") }
@@ -132,15 +146,23 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             onExecuteCommand = ::dispatchAiCommand,
             requestCameraFrame = ::captureAiFrame,
         )
+        gamepad = GamepadManager(
+            context = this,
+            onDevicesChanged = { list ->
+                if (list.isNotEmpty() && started) post { it.toast("Controller: ${list.first().name}") }
+            },
+        )
+        syncGamepadProfile()
         camera = CameraFeed(
             this,
             PinchDetector(pinchSink),
             { },
             { m -> post { it.toast(m) } },
             pinch2 = PinchDetector(pinch2Sink),
-            onLandmarks = { lm -> post { it.onHandLandmarks(lm) } },
+            onHandFrame = { frame -> post { it.onHandFrame(frame) } },
         )
         camera.setGestureParams(prefs.gestureParams())
+        camera.setHandTrackingConfig(prefs.handTrackingConfig())
         // Plain real-world camera draws its preview straight on the GPU; the camera texture is made on the GL thread.
         camera.previewHost = object : CameraFeed.PreviewHost {
             override val previewSupported: Boolean
@@ -197,6 +219,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         started = true
         head.start()
         thermal.start()
+        gamepad.start()
         view.onResume()
         applyCamera()
         // Reattach app displays that were stopped while in the background.
@@ -212,6 +235,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         post { it.onVrPause() }
         view.queueEvent(::stopDemo) // finalize the file cleanly (before GL stops)
         camera.configure(passthrough = false, hands = false)
+        gamepad.stop()
         head.stop()
         thermal.stop()
         ai.onPause()
@@ -436,7 +460,73 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     override fun gestureParamsChanged() {
         camera.setGestureParams(prefs.gestureParams())
+        camera.setHandTrackingConfig(prefs.handTrackingConfig())
     }
+
+    private fun syncGamepadProfile() {
+        val roles = StickRole.entries
+        val buttons = if (prefs.gameModeEnabled) ControllerProfile.gamingButtons() else ControllerProfile.defaultButtons()
+        gamepad.mapper.profile = ControllerProfile(
+            id = if (prefs.gameModeEnabled) "gaming" else "default",
+            name = if (prefs.gameModeEnabled) "Gaming" else "Default VR",
+            leftStick = roles[prefs.controllerLeftStickRole.coerceIn(0, roles.lastIndex)],
+            rightStick = roles[prefs.controllerRightStickRole.coerceIn(0, roles.lastIndex)],
+            buttons = buttons,
+            calibration = prefs.controllerCalibration(),
+        )
+    }
+
+    override fun controllerStatus(): String = gamepad.statusSummary()
+
+    override fun controllerPreview(): String = gamepad.mapper.calibratedPreview()
+
+    override fun controllerHaptic(durationMs: Long) {
+        gamepad.vibrate(durationMs)
+    }
+
+    override fun controllerConfigChanged() = syncGamepadProfile()
+
+    override fun handCalibrationToggle(): String {
+        return if (!handCalibrating) {
+            handCalibrating = true
+            camera.startPinchCalibration()
+            "Open and pinch hand 3x, then tap again"
+        } else {
+            handCalibrating = false
+            val bias = camera.finishPinchCalibration()
+            if (bias != null) {
+                prefs.handPinchBiasPct = (bias * 100f).toInt().coerceIn(75, 135)
+                camera.setHandTrackingConfig(prefs.handTrackingConfig())
+                "Pinch calibrated (${prefs.handPinchBiasPct}%)"
+            } else "Not enough hand movement — try again"
+        }
+    }
+
+    override fun handLuma(): Float = camera.averageLuma
+
+    override fun takeScreenshot() {
+        pendingScreenshot = true
+    }
+
+    override fun mediaAction(action: VrInputAction): String = MediaControl.dispatch(this, action).orEmpty()
+
+    override fun virtualTurn(deltaDeg: Float) {
+        virtualYawDeg = ((virtualYawDeg + deltaDeg + 540f) % 360f) - 180f
+        poses.clear()
+    }
+
+    override fun comfortVignette(strength: Float) {
+        comfortVignetteLevel = strength.coerceIn(0f, 1f)
+    }
+
+    override fun aiRecommendProfile(): Pair<ProfileKind, String> {
+        val s = scene
+        val winCount = s?.openWindows()?.size ?: 0
+        val pcActive = false
+        return ai.recommendProfile(winCount, pcActive, gamepad.devices.isNotEmpty(), camera.averageLuma)
+    }
+
+    override fun aiSuggestMapping(goal: String) = ai.suggestMapping(goal)
 
     override fun listRooms(): RoomCatalog = SpatialStore.loadCatalog(this)
 
@@ -526,6 +616,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         if (!room.active) head.recenter()
         lookYaw = 0f
         lookPitch = 0f
+        virtualYawDeg = 0f
         // Poses recorded before the recenter belong to the old yaw frame.
         poses.clear()
         scene?.recentered()
@@ -593,6 +684,11 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     }
 
     override fun onGenericMotionEvent(e: MotionEvent): Boolean {
+        if (gamepad.isGamepadMotion(e)) {
+            val edges = gamepad.handleMotionEvent(e)
+            edges.forEach { (act, down) -> post { it.executeInputAction(act, down) } }
+            return true
+        }
         if (e.actionMasked != MotionEvent.ACTION_SCROLL) return super.onGenericMotionEvent(e)
         val h = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
         val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
@@ -602,6 +698,10 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        gamepad.handleKeyEvent(event)?.let { (act, down) ->
+            post { it.executeInputAction(act, down) }
+            return true
+        }
         val down = event.action == KeyEvent.ACTION_DOWN
         val gamepad = event.isFromSource(InputDevice.SOURCE_GAMEPAD)
         when (event.keyCode) {
@@ -732,6 +832,11 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         // used as it is. The camera picture and the windows are then drawn in one frame, so windows stay on
         // the room and cannot drift against it.
         if (room.active && room.lockedHead(headM, poses, headLocked)) headLocked.copyInto(headM)
+        if (kotlin.math.abs(virtualYawDeg) > 0.01f) {
+            Matrix.setRotateM(yawTurnM, 0, virtualYawDeg, 0f, 1f, 0f)
+            Matrix.multiplyMM(virtualHead, 0, yawTurnM, 0, headM, 0)
+            virtualHead.copyInto(headM)
+        }
         // View-step stats: angle between the rendered view of this frame and the previous one.
         if (tracked) {
             if (viewPrev) {
@@ -746,9 +851,11 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             s.setRay(-headM[8], -headM[9], -headM[10], true)
         } else aim(s)
         s.pointWithHand(headM, dt, stereo, touching)
+        s.applyControllerFrame(gamepad.mapper.sampleFrame(dt))
         s.update(dt)
         if (stereo) drawStereo(s) else drawMono(s)
         fulfillVisionReadback()
+        fulfillScreenshotReadback()
         recordDemo(s, dt)
     }
 
@@ -798,6 +905,36 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         s.setRay(axis(0), axis(1), axis(2), touching)
     }
 
+    private fun fulfillScreenshotReadback() {
+        if (!pendingScreenshot) return
+        pendingScreenshot = false
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        val buf = java.nio.ByteBuffer.allocateDirect(w * h * 4).order(java.nio.ByteOrder.nativeOrder())
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf)
+        buf.rewind()
+        io.execute {
+            val res = runCatching {
+                val raw = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+                raw.copyPixelsFromBuffer(buf)
+                val m = android.graphics.Matrix().apply { postScale(1f, -1f) }
+                val flipped = android.graphics.Bitmap.createBitmap(raw, 0, 0, w, h, m, false)
+                raw.recycle()
+                val out = if (stereo && flipped.width > flipped.height) {
+                    val crop = android.graphics.Bitmap.createBitmap(flipped, 0, 0, flipped.width / 2, flipped.height)
+                    flipped.recycle()
+                    crop
+                } else flipped
+                val saved = ScreenshotHelper.savePng(this, out)
+                out.recycle()
+                saved.getOrThrow()
+            }
+            post {
+                it.toast(res.fold({ name -> "Saved screenshot: $name" }, { e -> "Screenshot failed: ${e.message}" }))
+            }
+        }
+    }
+
     private fun drawMono(s: Scene) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
         glViewport(0, 0, width, height)
@@ -827,6 +964,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         glUniform1i(lensProgram["uTex"], 0)
         glUniform1f(lensProgram["uChroma"], prefs.chroma * 0.0012f)
         glUniform1i(lensProgram["uGrid"], if (prefs.lensGrid) 1 else 0)
+        glUniform1f(lensProgram["uVignette"], comfortVignetteLevel)
         glBindBuffer(GL_ARRAY_BUFFER, lensMesh)
         glEnableVertexAttribArray(0)
         glEnableVertexAttribArray(1)
