@@ -1203,9 +1203,9 @@ class Scene(
                     buildWindow(win)
                 }
                 miniPill(0.38f, 0.30f, "Save default") {
-                    appProfiles[app.component] = AppWindowProfile(app.component, app.size, app.dpi, app.opacity, app.curve).clamped()
+                    appProfiles[app.app.component] = AppWindowProfile(app.app.component, app.size, app.dpi, app.opacity, app.curve).clamped()
                     saveProfiles()
-                    toast("Saved window profile for ${app.label}")
+                    toast("Saved window profile for ${app.app.label}")
                 }
             } else if (win is PcWindow) {
                 miniPill(0.08f, 0.28f, if (win.rightClickMode) "Click: Right" else "Click: Left", win.rightClickMode) {
@@ -2305,7 +2305,7 @@ class Scene(
         }
         when {
             p.panel === kb.panel -> when {
-                e === kb.trackpadElement -> {
+                e != null && e === kb.trackpadElement -> {
                     if (p.panel.intersect(eye, ray, tmp)) kb.trackpadMove(tmp[0] - e.x, tmp[1] - e.y)
                 }
                 e?.grab == true -> {
