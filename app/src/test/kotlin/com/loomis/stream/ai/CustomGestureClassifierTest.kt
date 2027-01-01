@@ -54,5 +54,8 @@ class CustomGestureClassifierTest {
         // Cooldown prevents immediate re-trigger.
         assertEquals(CustomGesture.NONE, clf.update(peace, 2000L))
         assertEquals(CustomGesture.NONE, clf.update(peace, 2800L))
+        // After cooldown expires (1520 + 1500 = 3020), a new hold fires again.
+        assertEquals(CustomGesture.NONE, clf.update(peace, 3100L))
+        assertEquals(CustomGesture.PEACE_SIGN, clf.update(peace, 3620L))
     }
 }

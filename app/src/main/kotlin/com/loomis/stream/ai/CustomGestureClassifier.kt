@@ -20,6 +20,7 @@ class CustomGestureClassifier(
 ) {
     private var candidate = CustomGesture.NONE
     private var candidateSince = 0L
+    private var hasFired = false
     private var lastFiredAt = 0L
 
     fun reset() {
@@ -33,7 +34,7 @@ class CustomGestureClassifier(
             reset()
             return CustomGesture.NONE
         }
-        if (nowMs - lastFiredAt < cooldownMs) return CustomGesture.NONE
+        if (hasFired && nowMs - lastFiredAt < cooldownMs) return CustomGesture.NONE
         val detected = classifyInstant(landmarks)
         if (detected == CustomGesture.NONE) {
             reset()
@@ -45,6 +46,7 @@ class CustomGestureClassifier(
             return CustomGesture.NONE
         }
         if (nowMs - candidateSince >= holdMs) {
+            hasFired = true
             lastFiredAt = nowMs
             reset()
             return detected
