@@ -50,9 +50,47 @@ class StartActivity : ComponentActivity() {
         if (!granted) Toast.makeText(this, "Hand tracking doesn't work without camera permission", Toast.LENGTH_SHORT).show()
         render()
     }
+    /** Result line under the backup buttons on the start screen. */
+    private var statusMessage: String? = null
+    /** Backup: the user picks where the one backup file is written (no storage permission needed). */
+    private val exportRoom = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) {
+            val text = SpatialStore.backupText(this)
+            val ok = text != null && runCatching {
+                contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) } ?: error("no stream")
+            }.isSuccess
+            statusMessage = if (ok) "Backup saved. Keep the file somewhere safe." else "Couldn't write the backup file"
+            Toast.makeText(this, statusMessage, Toast.LENGTH_SHORT).show()
+            render()
+        }
+    }
+    /** Restore: the user picks a backup file; room and windows are checked first and only then replaced. */
+    private val importRoom = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val message = runCatching {
+                val text = contentResolver.openInputStream(uri)?.use { input ->
+                    val buf = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(64 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(chunk)
+                        if (n < 0) break
+                        total += n
+                        if (total > 64 * 1024 * 1024) throw IllegalArgumentException("That file is too big to be a Loomis backup")
+                        buf.write(chunk, 0, n)
+                    }
+                    buf.toString("UTF-8")
+                } ?: throw IllegalArgumentException("Couldn't read that file")
+                SpatialStore.restoreBackup(this, text)
+            }.getOrElse { it.message ?: "Couldn't restore that file" }
+            statusMessage = message
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            render()
+        }
+    }
 
-    override fun onCreate(state: Bundle?) {
-        super.onCreate(state)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         prefs = Prefs(this)
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -119,13 +157,43 @@ class StartActivity : ComponentActivity() {
                     cameraPermission.launch(Manifest.permission.CAMERA)
                 else prefs.hands = checked
             })
+            addView(divider())
+            addView(toggleRow("Keyboard click sounds", prefs.keySound) { prefs.keySound = it })
         }
 
         card {
             addView(label("Room", 17f, 700, TEXT))
-            addView(body("The room is scanned on entry so you can pin windows to walls or push them far away. Camera images never leave the phone."))
+            addView(body(
+                "The first time you enter VR, Loomis guides you through a scan of your room: walls, floor, ceiling and furniture " +
+                    "tops are saved as surfaces, together with a 3D point cloud of everything the camera saw. On later visits it finds " +
+                    "the room again and puts your windows back where you left them. Everything stays on this phone: camera images are " +
+                    "never sent anywhere.",
+            ))
+            addView(label(SpatialStore.summary(this@StartActivity), 14f, 500, TEXT_3).apply { setPadding(0, dp(2), 0, dp(10)) })
             addView(divider())
             addView(toggleRow("Scan the room on entry", prefs.room) { prefs.room = it })
+            addView(divider())
+            val actions = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            actions.addView(pill("Back up room…", Pill.Tinted) {
+                if (SpatialStore.backupText(this@StartActivity) == null) {
+                    Toast.makeText(this@StartActivity, "No room saved yet", Toast.LENGTH_SHORT).show()
+                } else exportRoom.launch(SpatialStore.backupName())
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+            actions.addView(pill("Restore backup…", Pill.Tinted) {
+                importRoom.launch(arrayOf("text/plain", "application/octet-stream", "*/*"))
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(actions, params(top = 4))
+            statusMessage?.let { addView(label(it, 14f, 500, TEXT_2).apply { setPadding(0, dp(10), 0, 0) }) }
+            if (SpatialStore.hasPrevious(this@StartActivity)) {
+                addView(divider().apply { (layoutParams as LinearLayout.LayoutParams).topMargin = dp(12) })
+                addView(label("The room from before the last rescan is kept as a backup.", 14f, 400, TEXT_3).apply { setPadding(0, dp(10), 0, dp(8)) })
+                addView(pill("Bring back previous room", Pill.Tinted) {
+                    val ok = SpatialStore.restorePrevious(this@StartActivity)
+                    statusMessage = if (ok) "Previous room restored. Start VR to use it" else "Couldn't restore the previous room"
+                    Toast.makeText(this@StartActivity, statusMessage, Toast.LENGTH_SHORT).show()
+                    render()
+                })
+            }
         }
 
         card {

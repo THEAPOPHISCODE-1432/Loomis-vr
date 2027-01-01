@@ -15,14 +15,20 @@ class Prefs(context: Context) {
     var room by bool("room", true)
     /** On: the pointer follows the hand. Off: the gazed point is selected and the hand only clicks. */
     var handPointer by bool("handPointer", true)
-    /** 0 Lake, 1 Moon, 2 Dunes, 3 real world camera, 4+ photo environments (see Environment.PHOTO_FILES), then the 360° videos (Environment.VIDEO_FILES). */
-    var environment by int("environment", 0, 0..Environment.MAX_KIND)
+    /**
+     * 3 real world camera, 4+ photo environments (Environment.PHOTO_FILES), then the 360-degree videos
+     * (Environment.VIDEO_FILES). Older saved values that no longer exist (the removed generated landscapes and
+     * videos) read back as [Environment.DEFAULT].
+     */
+    var environment: Int
+        get() = store.getInt("environment", Environment.DEFAULT).let { if (Environment.isValid(it)) it else Environment.DEFAULT }
+        set(value) = store.edit().putInt("environment", if (Environment.isValid(value)) value else Environment.DEFAULT).apply()
     /** Small menu that opens when the palm faces the user. */
     var wristMenu by bool("wristMenu", true)
     /** When on, a flat (undistorted) demo video is recorded during the VR session. */
     var demo by bool("demo", false)
-    /** Virtual environment blended into the real world (0 Lake, 1 Moon, 2 Dunes). */
-    var blendKind by int("blendKind", 0, 0..2)
+    /** Short generated click when a key of the floating keyboard is pressed. */
+    var keySound by bool("keySound", true)
     var ipdMm by int("ipd", 63, 54..74)
     /** Screen-to-lens distance; smaller value = wider view. */
     var lensMm by int("lens", 42, 32..60)

@@ -15,44 +15,66 @@ import android.view.Surface
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
- * Background: procedural environments, photo panoramas, looping 360° videos or the real world from the camera.
+ * Background: photo panoramas, looping 360° videos or the real world from the camera.
  * Used only on the GL thread (the video player's callbacks arrive on the main thread and only flip flags).
  */
 class Environment(private val drawQuad: () -> Unit, private val assets: AssetManager? = null) {
-    private val generator = Program(Shaders.SCREEN_V, Shaders.ENV_F)
     private val sky = Program(Shaders.SCREEN_V, Shaders.SKY_F)
     private var pano: Target? = null
     private var cameraTex = 0
     private var cameraSize = 0 to 0
 
+    // Plain real-world camera on the GPU: the preview SurfaceTexture (external texture) is copied into [camTarget]
+    // on the GL thread. No bitmap, no CPU colour conversion, no upload.
+    private val camBlit = runCatching { Program(Shaders.SCREEN_V, Shaders.CAM_F) }
+        .onFailure { Log.e("Loomis", "camera blit", it) }.getOrNull()
+    private var camExtTex = 0
+    private var camSurfaceTexture: SurfaceTexture? = null
+    private var camSurface: Surface? = null
+    private var camTarget: Target? = null
+    private var camBufW = 0
+    private var camBufH = 0
+    private val camFrame = AtomicBoolean(false)
+    private val camMatrix = FloatArray(16)
+    private val camRot = FloatArray(4)
+    private var camFrames = 0
+    /** Counts camera frames for the mipmap refresh of the camera texture (blurred glass backdrop). */
+    private var camMips = 0
+    private var camSince = 0L
+    private var camAgeSum = 0L
+    private var camAgeN = 0
+    private var camAgeOffset = 0L
+    private var camAgeCal = false
+    /** Head pose (head to world) of the moment the frame now in camTarget was captured. GL thread only. */
+    private val camHead = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+    private var camHeadValid = false
+    /** Current head pose turned back to the capture pose of the newest frame: uCamRel. Identity = plain head-locked. */
+    private val camRel = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+    private val camRelT = FloatArray(16)
+    /** Largest head turn since capture seen in this statistics window (radians). */
+    private var camWarpMax = 0f
+    /** Recent head poses, set by the host before drawing; null while the pose is not the physical head pose. */
+    var cameraPoses: PoseHistory? = null
+
     private var shown = -1
-    private var wanted = 0
-    private var tile = -1
+    private var wanted = CAMERA
     var fade = 0f
         private set
     /** Environment ready in pano; -1: none or incomplete. */
     private var panoKind = -1
-    private var genKind = -1
-    /** How much of the real world turns into the virtual environment (0..1); starts in front and spreads around. */
-    var immersion = 0f
-    var immersionKind = 0
-    private var immersionNow = 0f
-    private val immersionCenter = floatArrayOf(0f, 0f, -1f)
     /** Cinema: the surroundings dim (0..1). */
     var dim = 0f
     private var dimNow = 0f
-    private val blendPainter = runCatching { Program(Shaders.SCREEN_V, Shaders.BLEND_F) }.getOrNull()
     private val shade get() = fade * (1f - 0.8f * dimNow)
-
-    /** The blend opens around [yaw] (degrees), the gaze direction. */
-    fun immersionToward(yaw: Float) {
-        Panel.direction(yaw, 0f, immersionCenter)
-    }
 
     /** null if the driver doesn't support it: continue without the room view. */
     private val roomPainter = runCatching { Program(Shaders.SCREEN_V, Shaders.ROOM_F) }
@@ -63,7 +85,6 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
     private var roomPano: Target? = null
     private var roomFrames = 0
     private var paintTick = 0
-    private var genTick = 0
     private val live = FloatArray(16)
     private val lens = FloatArray(4)
 
@@ -95,7 +116,7 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
     val isCamera get() = shown == CAMERA && roomPano == null
     val texture
         get() = when {
-            shown == CAMERA -> roomPano?.tex ?: cameraTex
+            shown == CAMERA -> roomPano?.tex ?: camTarget?.tex ?: cameraTex
             shown >= VIDEO_BASE -> videoPano?.tex ?: 0
             else -> pano?.tex ?: 0
         }
@@ -105,31 +126,18 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
     }
 
     fun thumbnail(kind: Int): Int {
-        // Photo and video environments ship a small upright preview next to the full panorama.
+        // Every environment with a card ships a small upright preview next to its full panorama.
         val preview = when {
             kind >= VIDEO_BASE -> VIDEO_FILES.getOrNull(kind - VIDEO_BASE)?.let { "env/video/${it}_thumb.jpg" }
             else -> PHOTO_FILES.getOrNull(kind - PHOTO_BASE)?.let { "env/${it}_thumb.jpg" }
-        }
-        if (preview != null) {
-            glBindFramebuffer(GL_FRAMEBUFFER, 0)
-            val bmp = runCatching { assets?.open(preview)?.use { BitmapFactory.decodeStream(it) } }
-                .onFailure { Log.e("Loomis", "env thumb $preview", it) }.getOrNull() ?: return 0
-            return Gl.texture(bmp).also { bmp.recycle() }
-        }
-        val t = Target(384, 240, mipmaps = true)
-        t.bind()
-        generator.use()
-        glUniform1i(generator["uKind"], kind)
-        glUniform1i(generator["uThumb"], 1)
-        glDisable(GL_BLEND)
-        drawQuad()
-        Gl.bind(0, t.tex)
-        glGenerateMipmap(GL_TEXTURE_2D)
+        } ?: return 0
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
-        return t.tex
+        val bmp = runCatching { assets?.open(preview)?.use { BitmapFactory.decodeStream(it) } }
+            .onFailure { Log.e("Loomis", "env thumb $preview", it) }.getOrNull() ?: return 0
+        return Gl.texture(bmp).also { bmp.recycle() }
     }
 
-    /** Spreads heavy generation across frames: doesn't stall or overheat the GPU. */
+    /** Once per frame: fades to the chosen environment and advances the cinema dim. */
     fun update(dt: Float) {
         if (shown != wanted) {
             fade = (fade - dt * 3f).coerceAtLeast(0f)
@@ -139,7 +147,7 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
                 return
             }
             if (wanted == CAMERA) {
-                if (cameraTex == 0 && roomPano == null) return // waiting for the first frame
+                if (roomPano == null && camTarget == null && cameraTex == 0) return // waiting for the first frame
                 stopVideo(shown)
                 shown = CAMERA
                 return
@@ -152,52 +160,21 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
             fade = (fade + dt * 1.2f).coerceAtMost(1f)
             if (shown >= VIDEO_BASE && videoKind == shown) blitVideo()
         }
-        // While in the real world, the virtual environment is prepared piece by piece in the background for blending.
-        if (shown == CAMERA && immersion > 0f && genTick++ % 2 == 0) generate(immersionKind)
-        val ready = shown == CAMERA && panoKind == immersionKind && blendPainter != null
-        immersionNow += ((if (ready) immersion else 0f) - immersionNow) * (1f - kotlin.math.exp(-dt * 2.2f))
-        if (immersionNow < 0.002f && immersion == 0f) immersionNow = 0f
         dimNow += (dim - dimNow) * (1f - kotlin.math.exp(-dt * 3f))
     }
 
-    /** Generates one tile of the environment; true when all are done. */
+    /** Puts the chosen environment into its texture; true once it is ready to show. */
     private fun generate(kind: Int): Boolean {
         if (kind >= VIDEO_BASE) return prepareVideo(kind)
         if (panoKind == kind) return true
-        val photo = PHOTO_FILES.getOrNull(kind - PHOTO_BASE)
-        if (photo != null) {
-            loadPhoto(kind, photo)
-            return true
-        }
-        if (genKind != kind) {
-            genKind = kind
-            panoKind = -1
-            tile = -1
-        }
-        val target = pano ?: Target(PANO_W, PANO_H, mipmaps = true, repeat = true).also { pano = it }
-        tile++
-        target.bind()
-        glEnable(GL_SCISSOR_TEST)
-        glScissor(tile % COLS * TILE, tile / COLS * TILE, TILE, TILE)
-        generator.use()
-        glUniform1i(generator["uKind"], kind)
-        glUniform1i(generator["uThumb"], 0)
-        glDisable(GL_BLEND)
-        drawQuad()
-        glDisable(GL_SCISSOR_TEST)
-        glBindFramebuffer(GL_FRAMEBUFFER, 0)
-        glEnable(GL_BLEND)
-        if (tile < COLS * ROWS - 1) return false
-        Gl.bind(0, target.tex)
-        glGenerateMipmap(GL_TEXTURE_2D)
-        panoKind = kind
-        tile = -1
+        val photo = PHOTO_FILES.getOrNull(kind - PHOTO_BASE) ?: return false
+        loadPhoto(kind, photo)
         return true
     }
 
     /**
-     * Uploads a bundled photo panorama (assets/env/<name>.jpg, 4096x2048 equirectangular) into the same
-     * texture the procedural environments are painted into. Other sizes are scaled to 4096x2048 first.
+     * Uploads a bundled photo panorama (assets/env/<name>.jpg, 4096x2048 equirectangular) into the
+     * panorama texture. Other sizes are scaled to 4096x2048 first.
      *
      * The full panoramas are stored vertically flipped (sky at the file's bottom row): Android Bitmap row 0
      * is the top of the picture, but OpenGL texture v=0 is the bottom and the panorama shader expects the
@@ -205,9 +182,7 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
      * are ordinary upright images shown through [Gl.texture].
      */
     private fun loadPhoto(kind: Int, name: String) {
-        genKind = kind
         panoKind = -1
-        tile = -1
         val target = pano ?: Target(PANO_W, PANO_H, mipmaps = true, repeat = true).also { pano = it }
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
         val bmp = runCatching { assets?.open("env/$name.jpg")?.use { BitmapFactory.decodeStream(it) } }
@@ -530,7 +505,14 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
         return false
     }
 
+    /** Bitmap upload (fallback when the GPU preview isn't available). */
     fun uploadCamera(bitmap: Bitmap) {
+        // Only one camera texture is used at a time: drop the GPU one if the fallback takes over.
+        camTarget?.release()
+        camTarget = null
+        // A bitmap frame is drawn as it arrives: no capture pose to correct for, the picture is head-locked as before.
+        camHeadValid = false
+        Matrix.setIdentityM(camRel, 0)
         val size = bitmap.width to bitmap.height
         if (cameraTex == 0 || size != cameraSize) {
             if (cameraTex != 0) Gl.delete(cameraTex)
@@ -540,6 +522,191 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
             Gl.bind(0, cameraTex)
             GLUtils.texSubImage2D(GL_TEXTURE_2D, 0, 0, 0, bitmap)
             glGenerateMipmap(GL_TEXTURE_2D)
+        }
+    }
+
+    // ---------------------------------------------------------------- plain real-world camera on the GPU
+
+    /** True when the camera preview can be drawn straight on the GPU (no CPU copy). */
+    val cameraPreviewSupported: Boolean get() = camBlit != null
+
+    /**
+     * GL thread. Gives the camera a surface that writes into a SurfaceTexture on an external texture, so preview
+     * frames arrive on the GPU with no CPU work. [blitCamera] draws them into the camera texture. Null if the GPU
+     * preview isn't available here (the caller then keeps the bitmap path).
+     */
+    fun openCameraSurface(width: Int, height: Int): Surface? {
+        if (camBlit == null || width <= 0 || height <= 0) return null
+        closeCameraSurface(null)
+        return try {
+            camExtTex = Gl.externalTexture()
+            val st = SurfaceTexture(camExtTex)
+            st.setDefaultBufferSize(width, height)
+            camFrame.set(false)
+            st.setOnFrameAvailableListener { camFrame.set(true) }
+            camSurfaceTexture = st
+            camBufW = width
+            camBufH = height
+            Surface(st).also { camSurface = it }
+        } catch (e: Exception) {
+            Log.e("Loomis", "camera preview surface", e)
+            closeCameraSurface(null)
+            null
+        }
+    }
+
+    /** GL thread. The camera no longer uses [surface] (or any surface when null): release it. The camera texture stays. */
+    fun closeCameraSurface(surface: Surface?) {
+        val open = camSurface ?: return
+        if (surface != null && surface !== open) return
+        camSurface = null
+        runCatching { open.release() }
+        val st = camSurfaceTexture
+        camSurfaceTexture = null
+        runCatching { st?.setOnFrameAvailableListener(null) }
+        runCatching { st?.release() }
+        if (camExtTex != 0) Gl.delete(camExtTex)
+        camExtTex = 0
+        camFrame.set(false)
+        camBufW = 0
+        camBufH = 0
+        camAgeCal = false
+        camAgeOffset = 0L
+        camHeadValid = false
+        camWarpMax = 0f
+        Matrix.setIdentityM(camRel, 0)
+    }
+
+    /**
+     * GL thread, once per frame: if the camera delivered a new preview frame, draws it into the camera texture.
+     * [rotation] is the current display rotation (Surface.ROTATION_*). True if a new picture was drawn.
+     */
+    fun blitCamera(rotation: Int): Boolean {
+        val st = camSurfaceTexture ?: return false
+        val blit = camBlit ?: return false
+        if (!camFrame.getAndSet(false)) return false
+        return try {
+            // The external texture must be bound while the SurfaceTexture updates it.
+            Gl.bind(0, camExtTex, android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES)
+            st.updateTexImage()
+            st.getTransformMatrix(camMatrix)
+            val nowNs = android.os.SystemClock.elapsedRealtimeNanos()
+            if (!camAgeCal) {
+                camAgeCal = true
+                // Camera timestamps may use another clock base (with or without deep sleep): measure the offset once.
+                val raw = nowNs - st.timestamp
+                camAgeOffset = if (raw in 0..2_000_000_000L) 0L else raw
+            }
+            val age = nowNs - st.timestamp - camAgeOffset
+            if (age in 0..500_000_000L) {
+                camAgeSum += age
+                camAgeN++
+            }
+            // Head pose of the moment this frame was taken: the sky shader draws the picture from it (timewarp).
+            val poses = cameraPoses
+            camHeadValid = poses != null && poses.at(st.timestamp + camAgeOffset, camHead)
+            // The matrix turns the sensor buffer to the device's natural orientation; the display rotation is added
+            // here, the same combination CameraX's own preview uses.
+            val display = when (rotation) {
+                Surface.ROTATION_90 -> 90
+                Surface.ROTATION_180 -> 180
+                Surface.ROTATION_270 -> 270
+                else -> 0
+            }
+            val net = (matrixRotation(camMatrix) - display + 360) % 360
+            val side = net == 90 || net == 270
+            val tw = if (side) camBufH else camBufW
+            val th = if (side) camBufW else camBufH
+            // One camera texture, reused while the preview size stays the same, with mipmaps for the blurred
+            // glass backdrop (the dock and cards show a blurred copy of the camera behind them). They are
+            // rebuilt only every 16th frame: a blurred copy does not need to be current, so this costs almost
+            // nothing per frame.
+            val target = camTarget?.takeIf { it.width == tw && it.height == th } ?: run {
+                camTarget?.release()
+                Target(tw, th, mipmaps = true).also { camTarget = it }
+            }
+            val rad = Math.toRadians(display.toDouble())
+            val c = cos(rad).toFloat()
+            val s = sin(rad).toFloat()
+            // Sample the natural-orientation frame rotated by -display (clockwise-positive visual rotation).
+            camRot[0] = c; camRot[1] = -s; camRot[2] = s; camRot[3] = c
+            target.bind()
+            glDisable(GL_BLEND)
+            glDisable(GL_SCISSOR_TEST)
+            blit.use()
+            glUniform1i(blit["uTex"], 0)
+            glUniformMatrix4fv(blit["uTexM"], 1, false, camMatrix, 0)
+            glUniformMatrix2fv(blit["uRot"], 1, false, camRot, 0)
+            drawQuad()
+            glBindFramebuffer(GL_FRAMEBUFFER, 0)
+            glEnable(GL_BLEND)
+            if (camMips++ % 16 == 0) {
+                Gl.bind(0, target.tex)
+                glGenerateMipmap(GL_TEXTURE_2D)
+            }
+            // Only one camera texture is used at a time: drop a leftover bitmap texture.
+            if (cameraTex != 0) {
+                Gl.delete(cameraTex)
+                cameraTex = 0
+                cameraSize = 0 to 0
+            }
+            camFrames++
+            val now = android.os.SystemClock.uptimeMillis()
+            if (camSince == 0L) camSince = now
+            if (now - camSince >= 2000) {
+                val fps = camFrames * 1000 / (now - camSince)
+                val ageText = if (camAgeN > 0) (camAgeSum / camAgeN / 1_000_000).toString() + "ms" else "?"
+                val warpText = (camWarpMax * 180f / PI.toFloat()).roundToInt().toString() + "deg"
+                Log.i("Loomis", "camera gpu: " + fps + "/s age=" + ageText + " warp=" + warpText)
+                camFrames = 0
+                camAgeSum = 0
+                camAgeN = 0
+                camWarpMax = 0f
+                camSince = now
+            }
+            true
+        } catch (e: RuntimeException) {
+            // The surface went away under us: skip this frame; the next camera start makes a new SurfaceTexture.
+            Log.w("Loomis", "camera frame", e)
+            false
+        }
+    }
+
+    /**
+     * GL thread, once per rendered frame before drawing: where the real-world camera picture is drawn for this
+     * frame's head pose [head] (head to world). It is always the newest camera frame at its own capture pose, so
+     * the room stays where it was seen while the camera catches up. There is deliberately no second frame and no
+     * gliding window: any extra moving part here made the whole picture creep or slide by itself.
+     */
+    fun cameraWarp(head: FloatArray) {
+        if (!camHeadValid) {
+            Matrix.setIdentityM(camRel, 0)
+            return
+        }
+        Matrix.transposeM(camRelT, 0, camHead, 0)
+        Matrix.multiplyMM(camRel, 0, camRelT, 0, head, 0)
+        val turn = rotationAngle(camRel)
+        if (turn > MAX_WARP) {
+            // The capture is too far in the past (camera stalled in dim light, or a sudden fast turn): show the
+            // picture head-locked for a moment instead of pinning it at a clamped angle and then letting it jump.
+            Matrix.setIdentityM(camRel, 0)
+        } else if (turn > camWarpMax) camWarpMax = turn
+    }
+
+    /** Rotation angle (radians) of the rotation part of [m]. */
+    private fun rotationAngle(m: FloatArray): Float {
+        val tr = m[0] + m[5] + m[10]
+        return acos(((tr - 1f) * 0.5f).coerceIn(-1f, 1f))
+    }
+
+    /** Which 90 degree step the SurfaceTexture matrix applies to the buffer (where its "up" direction (0, 1) lands). */
+    private fun matrixRotation(m: FloatArray): Int {
+        val x = m[4]
+        val y = m[5]
+        return if (abs(y) >= abs(x)) {
+            if (y >= 0f) 0 else 180
+        } else {
+            if (x >= 0f) 90 else 270
         }
     }
 
@@ -554,23 +721,12 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
         glUniform1f(sky["uFade"], shade)
         glUniform1i(sky["uCamera"], if (isCamera) 1 else if (realWorld) 2 else 0)
         glUniform2f(sky["uCamTan"], CAM_TAN_X, CAM_TAN_Y)
+        // Timewarp matrix (worked out once per frame in cameraWarp): the newest frame at its capture pose.
+        glUniformMatrix4fv(sky["uCamRel"], 1, false, if (camHeadValid) camRel else IDENTITY, 0)
         drawQuad()
         glEnable(GL_BLEND)
         if (shown != CAMERA) return
         if (roomPano != null && livePainter != null) drawLive(viewProj, eye)
-        val painter = blendPainter
-        if (immersionNow > 0.003f && painter != null && panoKind == immersionKind) {
-            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
-            painter.use()
-            Gl.bind(0, pano!!.tex)
-            glUniform1i(painter["uEnv"], 0)
-            glUniformMatrix4fv(painter["uHead"], 1, false, head, 0)
-            glUniform4fv(painter["uTan"], 1, tan, 0)
-            glUniform1f(painter["uFade"], shade)
-            glUniform1f(painter["uAmount"], immersionNow)
-            glUniform3fv(painter["uCenter"], 1, immersionCenter, 0)
-            drawQuad()
-        }
     }
 
     private fun drawLive(viewProj: FloatArray, eye: FloatArray) {
@@ -588,35 +744,40 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
     }
 
     companion object {
-        /** Kinds 0-2 are the procedural environments (lake, moon, dunes); 3 is the real world camera. */
+        /** 3 is the real world camera (kept for saved settings); the others are listed in [PHOTO_FILES] and [VIDEO_FILES]. */
         const val CAMERA = 3
-        /** Photo environments start here, one per entry of [PHOTO_FILES]; 3 stays the real world for saved settings. */
+        /** Photo environments start here, one per entry of [PHOTO_FILES]. */
         const val PHOTO_BASE = 4
         /**
-         * File names under assets/env/: `<name>.jpg` is the full 4096x2048 panorama, stored vertically flipped
-         * (see [loadPhoto]); `<name>_thumb.jpg` is the upright 384x240 card preview.
+         * File names under assets/env/: <name>.jpg is the full 4096x2048 panorama, stored vertically flipped
+         * (see [loadPhoto]); <name>_thumb.jpg is the upright 384x240 card preview.
          */
         val PHOTO_FILES = arrayOf("forest", "meadow", "rocks", "night_bridge", "pure_sky")
         /** Labels shown in the Environments tab, same order as [PHOTO_FILES]. */
         val PHOTO_NAMES = arrayOf("Forest", "Meadow", "Rocks", "Winter night", "Open sky")
         /**
          * Video environments start here, one per entry of [VIDEO_FILES]: assets/env/video/<name>.mp4 is a looping
-         * 2048x1024 equirectangular video with sound, <name>_thumb.jpg its upright 384x240 card preview.
+         * 2:1 equirectangular video with sound, <name>_thumb.jpg its upright 384x240 card preview.
          */
         val VIDEO_BASE = PHOTO_BASE + PHOTO_FILES.size
-        val VIDEO_FILES = arrayOf("falls", "bridge", "ducks", "beach", "suthep")
-        val VIDEO_NAMES = arrayOf("Crystal falls", "Tower Bridge", "Park pond", "Pebbly beach", "Doi Suthep")
+        /** The 1080p, 30 fps Lupin field clip is scaled into the [VIDEO_W]x[VIDEO_H] panorama texture. */
+        val VIDEO_FILES = arrayOf("lupin")
+        val VIDEO_NAMES = arrayOf("Lupin field")
         /** Highest environment kind; stored in the preferences. */
         val MAX_KIND = VIDEO_BASE + VIDEO_FILES.size - 1
+        /** Opened on a fresh install and whenever the saved kind no longer exists. */
+        val DEFAULT = VIDEO_BASE
+        /** True for a kind that has a panorama or a video behind it. */
+        fun isValid(kind: Int): Boolean = kind == CAMERA || kind in PHOTO_BASE..MAX_KIND
         /** Poco F5 main camera: 6.49 x 4.87 mm sensor, 4.68 mm focal length. */
         const val CAM_TAN_X = 0.694f
         const val CAM_TAN_Y = 0.521f
+        /** Largest turn since capture (radians, about 29 degrees) the camera picture is still warped by. */
+        private const val MAX_WARP = 0.5f
+        private val IDENTITY = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
         private const val PANO_W = 4096
         private const val PANO_H = 2048
-        private const val TILE = 512
-        private const val COLS = PANO_W / TILE
-        private const val ROWS = PANO_H / TILE
-        /** Bundled videos are 2048x1024 (2:1 equirectangular): sharp enough in VR and light to decode. */
+        /** Bundled videos are 2:1 equirectangular and drawn into a 2048x1024 panorama texture (same layout as photos). */
         const val VIDEO_W = 2048
         const val VIDEO_H = 1024
         /** The Environment that opened the active video; a recreated GL context takes it over. */

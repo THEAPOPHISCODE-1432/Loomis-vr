@@ -11,18 +11,34 @@ const float PI = 3.14159265;
 vec2 equirect(vec3 d){ return vec2(atan(d.x, -d.z)/(2.0*PI)+0.5, asin(clamp(d.y,-1.0,1.0))/PI+0.5); }
 """
 
-    /** Samples the generated environment (equirectangular texture) by view direction. */
+    /**
+     * Samples the generated environment (equirectangular texture) by view direction.
+     * Real-world camera (uCamera==1):
+     *  - uEnv / uCamRel: the newest camera frame, placed at the head pose of the moment it was captured, so the
+     *    picture stays where it was seen instead of sliding with the head while the camera catches up.
+     *  - The picture is drawn from that one frame only, with a soft edge in the frame's own space. There is no
+     *    second frame and no moving window, so the view cannot creep or slide while the head is still.
+     * With the pose identity it is the plain head-locked picture (also used for the bitmap fallback).
+     */
     const val SKY_F = """#version 300 es
 precision highp float;
 in vec2 vP; out vec4 o;
 uniform sampler2D uEnv; uniform mat4 uHead; uniform vec4 uTan; uniform float uFade; uniform int uCamera; uniform vec2 uCamTan;
+uniform mat4 uCamRel;
 $EQUIRECT
 void main(){
   vec2 t = mix(uTan.xy, uTan.zw, vP*0.5+0.5);
   if(uCamera==1){
-    vec2 uv = t/uCamTan*0.5+0.5;
-    vec2 e = smoothstep(vec2(0.0), vec2(0.04), uv)*smoothstep(vec2(0.0), vec2(0.04), 1.0-uv);
-    o = vec4(textureLod(uEnv, vec2(uv.x,1.0-uv.y), 0.0).rgb*e.x*e.y*uFade, 1.0);
+    // Plain real-world camera with time warp: the newest frame is drawn from the head pose of the moment it was
+    // captured, so the room stays where it is while the camera catches up and nothing slides on its own.
+    vec3 ray = normalize(vec3(t,-1.0));
+    vec3 r = mat3(uCamRel)*ray;
+    vec2 uv = r.xy/max(-r.z,0.05)/uCamTan*0.5+0.5;
+    // Soft edge in the frame's own space (no second frame, no moving window).
+    vec2 e = smoothstep(vec2(0.0), vec2(0.035), uv)*smoothstep(vec2(0.0), vec2(0.035), 1.0-uv);
+    float side = smoothstep(0.05, 0.25, -r.z);
+    vec3 rgb = textureLod(uEnv, vec2(uv.x,1.0-uv.y), 0.0).rgb;
+    o = vec4(rgb*e.x*e.y*side*uFade, 1.0);
   } else {
     vec3 d = normalize(mat3(uHead)*vec3(t,-1.0));
     vec4 c = textureLod(uEnv, equirect(d), 0.0);
@@ -34,22 +50,6 @@ void main(){
     }
     o = vec4(c.rgb*uFade, 1.0);
   }
-}"""
-
-    /** Virtual environment over the real world: a soft-edged window starting from the gaze direction, everywhere at [uAmount]=1. */
-    const val BLEND_F = """#version 300 es
-precision highp float;
-in vec2 vP; out vec4 o;
-uniform sampler2D uEnv; uniform mat4 uHead; uniform vec4 uTan; uniform float uFade, uAmount; uniform vec3 uCenter;
-$EQUIRECT
-void main(){
-  vec2 t = mix(uTan.xy, uTan.zw, vP*0.5+0.5);
-  vec3 d = normalize(mat3(uHead)*vec3(t,-1.0));
-  float ang = acos(clamp(dot(d,uCenter),-1.0,1.0));
-  float edge = uAmount*3.75;
-  float a = 1.0-smoothstep(edge-0.6, edge, ang);
-  if(a<=0.002) discard;
-  o = vec4(textureLod(uEnv, equirect(d), 0.0).rgb*uFade, a);
 }"""
 
     /** Paints the live camera frame into the surround texture using the direction it was captured from. */
@@ -92,6 +92,21 @@ in vec2 vP; out vec4 o; uniform samplerExternalOES uTex; uniform int uFlip;
 void main(){ vec2 t = vP*0.5+0.5; if(uFlip==1) t = 1.0-t; o = vec4(texture(uTex,t).rgb,1.0); }"""
 
     /**
+     * Plain real-world camera without CPU copies: copies the preview buffer (external texture from a SurfaceTexture)
+     * into the camera texture. uTexM brings the buffer to the device's natural orientation, uRot applies the display
+     * rotation. Written upside down on purpose: texture v = 0 then holds the top of the picture, the same layout
+     * GLUtils.texImage2D gives the bitmap texture, so the rest of the renderer works unchanged.
+     */
+    const val CAM_F = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+in vec2 vP; out vec4 o; uniform samplerExternalOES uTex; uniform mat4 uTexM; uniform mat2 uRot;
+void main(){
+  vec2 d = vec2(vP.x, -vP.y)*0.5;
+  o = vec4(texture(uTex, (uTexM*vec4(uRot*d+0.5, 0.0, 1.0)).xy).rgb, 1.0);
+}"""
+
+    /**
      * Copies a video frame (external texture, transform matrix from SurfaceTexture) into the equirectangular
      * background texture: vP.y = -1 lands on the ground (texture v = 0), vP.y = +1 on the sky (v = 1),
      * matching what [SKY_F] expects from the photo panoramas.
@@ -127,6 +142,12 @@ void main(){
     const val GLASS = 2
     const val SHADOW = 3
     const val RING = 4
+    /** Floating keyboard platter: frosted translucent glass, a fake soft backdrop under a cool tint from uColor. */
+    const val KEYGLASS = 5
+    /** Translucent keycap, pill or rounded key: top-lit, bevel, ring on hover (uHover) and flash on press (uParam). */
+    const val KEYCAP = 6
+    /** Keyboard top bar: dark navy, only its top corners rounded. */
+    const val KEYBAR = 7
 
     fun quadF(external: Boolean) = """#version 300 es
 ${if (external) "#extension GL_OES_EGL_image_external_essl3 : require" else ""}
@@ -135,15 +156,21 @@ in vec2 vP; in vec2 vUv; in vec3 vW; out vec4 o;
 uniform int uMode; uniform vec2 uSize; uniform float uRadius, uAlpha, uHover, uParam, uPad, uFade;
 uniform vec4 uColor; uniform vec2 uHit; uniform mat4 uTexM;
 uniform ${if (external) "samplerExternalOES" else "sampler2D"} uTex;
-uniform sampler2D uEnv; uniform int uCamera; uniform vec2 uCamTan; uniform mat4 uHeadInv;
+uniform sampler2D uEnv; uniform mat4 uHeadInv; uniform int uCamera; uniform vec2 uCamTan;
 $EQUIRECT
 float box(vec2 p, vec2 b, float r){ vec2 q=abs(p)-b+r; return length(max(q,0.0))+min(max(q.x,q.y),0.0)-r; }
-vec3 blurred(vec3 w){
+vec3 backdrop(vec3 w){
+  // Blurred copy of what is behind the glass (room, environment or camera): one lookup in the small mip
+  // levels of the environment texture. No extra render pass, no blur texture, no per-frame allocation.
+  vec3 d = normalize(w);
   if(uCamera==1){
-    vec3 v = mat3(uHeadInv)*w; vec2 uv = clamp(v.xy/max(-v.z,0.01)/uCamTan*0.5+0.5, 0.0, 1.0);
+    // Head-locked camera picture: the direction in the head frame gives the pixel in the camera frame.
+    vec3 v = mat3(uHeadInv)*d;
+    vec2 uv = clamp(v.xy/max(-v.z,0.01)/uCamTan*0.5+0.5, 0.0, 1.0);
     return textureLod(uEnv, vec2(uv.x,1.0-uv.y), 5.5).rgb;
   }
-  vec4 e = textureLod(uEnv, equirect(normalize(w)), 6.0); return e.rgb/max(e.a,0.05);
+  // Panorama environments and the scanned room surround (alpha = how much of the room is known).
+  vec4 e = textureLod(uEnv, equirect(d), 6.0); return e.rgb/max(e.a,0.05);
 }
 vec4 image(vec2 uv){
   ${
@@ -159,7 +186,12 @@ vec4 image(vec2 uv){
     }
 }
 void main(){
-  vec2 b = uSize*0.5; float d = box(vP,b,min(uRadius,min(b.x,b.y)));
+  vec2 b = uSize*0.5; float cr = min(uRadius,min(b.x,b.y));
+  float d = box(vP,b,cr);
+  // Top bar: round top corners, straight bottom edge. A full rounded box with the radius clamped to the bar's
+  // half height, united with a square bottom half. (A rounded box for the top half alone is shorter than twice
+  // its radius, which made its distance field hit zero in the middle of the bar: a false bright line.)
+  if(uMode==$KEYBAR){ d = min(box(vP,b,min(cr,b.y)), box(vP+vec2(0.0,b.y*0.5),vec2(b.x,b.y*0.5),0.0)); }
   float aa = max(fwidth(d),1e-5); float m = 1.0-smoothstep(-aa,aa*0.2,d);
   vec4 c = uColor;
   if(uMode==$SHADOW){ float s = 1.0-smoothstep(-uPad*0.5,uPad,d); o = vec4(0.0,0.0,0.0,s*s*uColor.a*uAlpha); return; }
@@ -169,20 +201,90 @@ void main(){
     float a = atan(vP.x,vP.y)/(2.0*PI); a = a<0.0?a+1.0:a;
     o = vec4(uColor.rgb, ring*(a<uParam?1.0:0.22)*uColor.a*uAlpha); return;
   }
+  if(uMode==$KEYBAR){
+    // Dark slate-blue title bar fused to the top of the platter: slightly translucent like the rest of the
+    // glass keyboard, a faint trace of the blurred backdrop behind it, a hair lighter toward the top and a
+    // thin soft sheen along the rim.
+    vec3 g = backdrop(vW)*uFade;
+    float ny = clamp(vP.y/b.y*0.5+0.5,0.0,1.0);
+    vec3 fill = uColor.rgb*(0.97+0.06*ny*ny) + g*0.03;
+    float w = max(fwidth(d),1e-6);
+    // Edge light only: d is negative inside, so smoothstep(-t,-t*0.2,d) is 1 at the edge and 0 inside.
+    float rim = smoothstep(-w*1.4,-w*0.25,d);
+    fill += rim*vec3(0.62,0.72,0.95)*(0.012+0.02*ny*ny);
+    c = vec4(fill, uColor.a);
+  }
   if(uMode==$IMAGE){ vec4 t=image(vUv); ${if (external) "" else "if(t.a>0.001) t.rgb/=t.a;"} c = t*uColor; }
   if(uMode==$GLASS){
-    vec3 g = blurred(vW)*uFade; float l = dot(g,vec3(0.3,0.59,0.11));
+    // Translucent glass panel (tab dock, status pill, cards, scan panel): a blurred copy of the room,
+    // environment or camera behind it, graded so white text stays readable, with light along the rim.
+    vec3 g = backdrop(vW)*uFade; float l = dot(g,vec3(0.3,0.59,0.11));
     g = mix(vec3(l),g,1.25)*0.72 + 0.085;
     // Glass darkens in bright surroundings so white text stays readable.
     g /= 1.0+1.5*max(dot(g,vec3(0.3,0.59,0.11))-0.30,0.0);
     g = mix(g, uColor.rgb, uColor.a);
-    // Edge light: bright at top and bottom, faint on the sides.
+    // Edge light, lit from above: strongest along the top edge, softer along the bottom, faint on the sides.
     float wdt = max(0.0035, aa*1.2); float rim = smoothstep(-wdt,-wdt*0.2,d);
-    float ny = abs(vP.y)/b.y; g += rim*(0.10+0.34*ny*ny);
-    g += 0.035*(vP.y/b.y);
+    float nyv = vP.y/b.y;
+    g += rim*(0.085+0.30*nyv*nyv+0.09*smoothstep(0.0,1.0,nyv));
+    g += 0.035*nyv;
     c = vec4(g, 0.94);
   }
-  if(uHover>0.001){ float h = length(vP-uHit)/max(0.09, min(b.x,b.y)*1.3); c.rgb += uHover*(0.07+0.20*exp(-h*h))*max(c.a,0.0); if(uMode==$SOLID) c.a=max(c.a,uHover*0.16); }
+  if(uMode==$KEYGLASS){
+    // Keyboard platter: frosted glass. The room, environment or camera behind the keyboard is read blurred
+    // (the same small mip lookup the tab dock, status pill and cards use: one lookup, no extra pass and no
+    // blur texture), graded to neutral grey with its contrast softened so it only shows as gentle light and
+    // dark patches, then overlayed with the slate tone t = uColor.rgb and mixed over it by uColor.a (0.78).
+    // The plate is drawn with that same alpha, so the blurred room shows through the whole platter (about a
+    // third of the light), a hair lighter toward the top, with a cool rim at the outer edge that is strongest
+    // along the top and there is nearly opaque.
+    vec3 t = uColor.rgb;
+    vec3 g = backdrop(vW)*uFade;
+    float gl = dot(g,vec3(0.3,0.59,0.11));
+    g = mix(vec3(gl), g, 0.72);
+    g = clamp(0.5+(g-0.5)*0.72, 0.0, 1.0);
+    vec3 ov = mix(2.0*g*t, 1.0-2.0*(1.0-g)*(1.0-t), step(0.5,g));
+    float ny = clamp(vP.y/b.y*0.5+0.5,0.0,1.0);
+    float plate = clamp(uColor.a,0.0,1.0);
+    g = mix(ov, t, plate);
+    g *= 0.985+0.03*ny;
+    float w = max(fwidth(d),1e-6);
+    // Thin cool rim that hugs the outer edge only and is strongest along the top.
+    float rim = smoothstep(-w*1.6,-w*0.3,d);
+    g += rim*vec3(0.62,0.72,0.95)*(0.05+0.07*ny);
+    c = vec4(g, clamp(plate + rim*(0.10+0.10*ny), 0.0, 0.985));
+  }
+  if(uMode==$KEYCAP){
+    // Keycap, suggestion pill, wide special key, round mic button or the close dot: one rounded-box distance d.
+    // Soft 3D look: the face uColor.rgb is lighter toward the top and shaded toward the bottom, with a broad
+    // upper sheen, a lit lip along the top edge and a darker lip along the bottom edge, so the keys read as
+    // gently domed rather than flat. Hovering brightens the face and draws a soft ring just inside the edge
+    // (uHover, uHit). Pressing (uParam) lights a live glow: a bright core on the face, a stronger inner ring
+    // and a soft halo that spills a few millimetres outside the key.
+    float w = max(fwidth(d),1e-6);
+    float up = clamp(vP.y/b.y*0.5+0.5,0.0,1.0);
+    float top = smoothstep(0.25,1.0,up), bot = smoothstep(0.65,0.0,up);
+    vec3 face = uColor.rgb*(0.87+0.23*top) + vec3(0.018*top*top);
+    float a = uColor.a;
+    float eL = smoothstep(-max(w*2.0,0.0020),-w*0.25,d);
+    float lip = smoothstep(-max(w*7.0,0.0064),-max(w*2.4,0.0022),d)*(1.0-eL);
+    face += eL*(0.075*top-0.060*bot) + lip*(0.030*top-0.040*bot);
+    float hb = uHover*(0.55+0.45*uPad);
+    face = mix(face,vec3(1.0),0.22*hb); a = max(a,min(a+0.14,0.96)*hb);
+    float hw = max(w*3.6,0.0032);
+    float ring = smoothstep(-hw,-w*0.4,d)*(1.0-smoothstep(-w*0.9,0.0,d));
+    face += ring*0.50*hb; a = max(a,ring*0.55*hb);
+    float pr = clamp(uParam,0.0,1.0);
+    vec2 np = vP/max(b,vec2(1e-4)); float core = exp(-dot(np,np)*1.5);
+    face = mix(face,vec3(1.0),0.30*pr*(0.60+0.40*core)); face += core*0.12*pr;
+    a = max(a,min(a+0.26,0.985)*pr);
+    float haloA = exp(-max(d,0.0)/0.0022)*0.60*pr;
+    face = mix(face,vec3(0.80,0.89,1.0),clamp(haloA,0.0,1.0));
+    a = max(a,haloA);
+    m = max(m,(1.0-smoothstep(-aa,aa*0.2,d-0.0050*pr))*pr);
+    c = vec4(face,clamp(a,0.0,1.0));
+  }
+  if(uHover>0.001 && uMode!=$KEYCAP){ float h = length(vP-uHit)/max(0.09, min(b.x,b.y)*1.3); c.rgb += uHover*(0.07+0.20*exp(-h*h))*max(c.a,0.0); if(uMode==$SOLID) c.a=max(c.a,uHover*0.16); }
   o = vec4(c.rgb, c.a*m*uAlpha);
 }"""
 
@@ -201,97 +303,5 @@ void main(){
   vec2 dx = dFdx(t)*0.25, dy = dFdy(t)*0.25;
   vec3 c = texture(uTex,t+dx+dy).rgb+texture(uTex,t-dx-dy).rgb+texture(uTex,t+dx-dy).rgb+texture(uTex,t-dx+dy).rgb;
   o = vec4(c*0.25,1.0);
-}"""
-
-    /** Environments are fully procedural; rendered into a texture once, then free per frame. */
-    const val ENV_F = """#version 300 es
-precision highp float; precision highp int;
-in vec2 vP; out vec4 o; uniform int uKind; uniform int uThumb;
-const float PI=3.14159265;
-float hash(vec3 p){ uvec3 q=uvec3(ivec3(floor(p)))*uvec3(1597334673u,3812015801u,2798796415u); uint n=(q.x^q.y^q.z)*1597334673u; n^=n>>15; n*=2246822519u; n^=n>>13; return float(n)/4294967295.0; }
-float noise(vec3 p){ vec3 i=floor(p),f=fract(p); f=f*f*f*(f*(f*6.0-15.0)+10.0);
-  return mix(mix(mix(hash(i),hash(i+vec3(1,0,0)),f.x),mix(hash(i+vec3(0,1,0)),hash(i+vec3(1,1,0)),f.x),f.y),
-             mix(mix(hash(i+vec3(0,0,1)),hash(i+vec3(1,0,1)),f.x),mix(hash(i+vec3(0,1,1)),hash(i+vec3(1,1,1)),f.x),f.y),f.z); }
-float fbm(vec3 p,int n){ float a=0.5,s=0.0; for(int i=0;i<n;i++){ s+=a*noise(p); p=p*2.03+17.1; a*=0.5; } return s; }
-float ridged(vec3 p,int n){ float a=0.5,s=0.0; for(int i=0;i<n;i++){ float v=1.0-abs(2.0*noise(p)-1.0); s+=a*v*v; p=p*2.07+9.7; a*=0.5; } return s; }
-float stars(vec3 d,float dens){ vec3 p=d*170.0; vec3 i=floor(p); float h=hash(i); if(h<dens) return 0.0;
-  vec3 c=i+0.3+0.4*vec3(hash(i+7.0),hash(i+13.0),hash(i+29.0)); float r=length(p-c); return (1.0-smoothstep(0.0,0.38,r))*(0.25+0.75*hash(i+41.0)); }
-
-vec3 lakeSky(vec3 d){
-  vec3 sun=normalize(vec3(0.28,0.07,-1.0)); float y=max(d.y,0.0); float sd=max(dot(d,sun),0.0);
-  vec3 c=mix(vec3(0.94,0.63,0.46),vec3(0.50,0.50,0.66),smoothstep(0.0,0.22,y));
-  c=mix(c,vec3(0.15,0.22,0.42),smoothstep(0.12,0.75,y));
-  c+=vec3(1.0,0.55,0.25)*(pow(sd,7.0)*0.28+pow(sd,60.0)*0.35);
-  vec3 q=vec3(d.xz/(y+0.16),0.0)*1.1; float cl=smoothstep(0.50,0.80,fbm(vec3(q.x*0.7,q.y*1.5,3.0),6));
-  vec3 cc=mix(vec3(0.60,0.50,0.60),vec3(1.0,0.76,0.60),pow(sd,2.0));
-  c=mix(c,cc,cl*0.62*smoothstep(0.02,0.18,y));
-  return c+stars(d,0.9975)*smoothstep(0.45,0.9,y)*0.6;
-}
-vec3 lakeLand(vec3 d){
-  vec3 c=lakeSky(d); vec2 a=normalize(d.xz); float e=d.y/length(d.xz); float az=atan(d.x,-d.z);
-  for(int i=0;i<4;i++){
-    float f=float(i); vec3 p=vec3(a*(2.2+f*1.5),f*11.3);
-    float h=(0.30-f*0.065)*ridged(p,7)*(0.6+0.7*noise(vec3(a*1.3,f*5.0)));
-    if(i==0) h+=0.21*exp(-pow((az+0.42)*2.9,2.0))*(0.86+0.22*ridged(p*2.5,5));
-    if(i==3) h=0.018+0.028*noise(vec3(a*9.0,2.0))+0.016*abs(fract(az*90.0+noise(vec3(a*60.0,1.0)))-0.5)*noise(vec3(a*170.0,4.0))*2.0;
-    float w=0.0012; float m=1.0-smoothstep(h-w,h+w,e);
-    float tex=ridged(vec3(a*(9.0+f*3.0),e*9.0+f*4.0),6);
-    vec3 rock=mix(vec3(0.46,0.40,0.53),vec3(0.07,0.10,0.14),f/3.0)*(0.62+0.65*tex);
-    if(i<2){ float sn=smoothstep(0.11+0.04*f,0.20,e+0.09*(tex-0.5)); rock=mix(rock,vec3(0.97,0.79,0.76)*(0.55+0.65*tex),sn*0.85); }
-    float haze=(1.0-f/3.4)*0.42+0.30*exp(-e*28.0)*(1.0-f/3.2);
-    c=mix(c,mix(rock,vec3(0.87,0.64,0.58),haze),m);
-  }
-  return c;
-}
-vec3 lake(vec3 d){
-  if(d.y>=0.0) return lakeLand(d);
-  float t=1.0/max(-d.y,0.004); vec2 p=d.xz*t; float k=min(1.0,9.0/t);
-  vec2 n=vec2(noise(vec3(p*vec2(2.2,6.0),1.0))-0.5,noise(vec3(p*vec2(2.2,6.0),8.0))-0.5)*0.10*k+(vec2(fbm(vec3(p*0.6,2.0),4))-0.47)*0.05;
-  vec3 r=normalize(vec3(d.x+n.x,-d.y+0.004+abs(n.y)*0.5,d.z+n.y)); float fr=0.30+0.62*pow(1.0-(-d.y),3.0);
-  return mix(vec3(0.03,0.07,0.11),lakeLand(r)*0.92,fr);
-}
-vec3 moon(vec3 d){
-  vec3 c=vec3(0.004,0.005,0.009)+stars(d,0.9945)*vec3(0.95,0.97,1.0);
-  float mw=exp(-pow(dot(d,normalize(vec3(0.5,0.55,0.4)))*3.6,2.0)); c+=mw*fbm(d*5.0,6)*vec3(0.10,0.10,0.14);
-  vec3 ed=normalize(vec3(-0.34,0.44,-1.0)); float R=0.125; vec3 er=normalize(cross(vec3(0,1,0),ed)), eu=cross(ed,er);
-  vec2 q=vec2(dot(d,er),dot(d,eu))/R; float q2=dot(q,q);
-  if(dot(d,ed)>0.0){
-    if(q2<1.0){ vec3 n=vec3(q,sqrt(1.0-q2)); float l=max(dot(n,normalize(vec3(-0.75,0.35,0.55))),0.0);
-      float land=smoothstep(0.50,0.56,fbm(n*2.1+3.0,6)); float cl=smoothstep(0.48,0.72,fbm(n*vec3(2.5,4.5,2.5)+9.0,6));
-      vec3 e=mix(vec3(0.04,0.16,0.42),vec3(0.20,0.30,0.14),land); e=mix(e,vec3(0.95),cl); e+=vec3(0.15,0.35,0.8)*pow(1.0-n.z,3.0);
-      c=mix(c,e*l*1.25,1.0-smoothstep(0.985,1.0,sqrt(q2))); }
-    else c+=vec3(0.2,0.45,1.0)*exp(-(sqrt(q2)-1.0)*22.0)*0.35*max(0.0,dot(normalize(q),vec2(-0.85,0.45))+0.35);
-  }
-  vec2 a=normalize(d.xz); float el=d.y/length(d.xz); float h1=0.085*fbm(vec3(a*2.6,4.0),6)-0.005; float h2=0.05*fbm(vec3(a*5.0,9.0),6)-0.03;
-  if(el<h1){ float s=fbm(vec3(a*18.0,el*40.0),5); c=vec3(0.36,0.355,0.35)*(0.35+0.8*s)*(0.6+3.5*max(el,0.0)); }
-  if(el<h2){ float t=1.6/max(0.035-el,0.02); vec2 p=a*t; float g=fbm(vec3(p*1.4,1.0),7); float gx=fbm(vec3(p*1.4+vec2(0.05,0.02),1.0),7);
-    float cr=0.0; for(int i=0;i<3;i++){ float sc=0.45*pow(2.3,float(i)); vec2 u=p*sc; vec2 id=floor(u); vec2 c0=id+0.35+0.3*vec2(hash(vec3(id,float(i))),hash(vec3(id,float(i)+5.0)));
-      float rr=0.12+0.18*hash(vec3(id,float(i)+9.0)); vec2 v=(u-c0)/rr; float r=length(v); if(r<1.4) cr+=(r<1.0? dot(v,vec2(0.8,-0.5))*0.5*r : (1.4-r)*0.35)*(1.0/(1.0+0.4*float(i))); }
-    float det=exp(-t*0.035); c=vec3(0.42,0.415,0.405)*(0.50+0.55*g+((g-gx)*5.0+cr*0.40)*det); }
-  return c;
-}
-vec3 dunes(vec3 d){
-  float y=max(d.y,0.0); vec3 sun=normalize(vec3(-0.45,0.16,-1.0)); float sd=max(dot(d,sun),0.0);
-  vec3 c=mix(vec3(0.99,0.83,0.71),vec3(0.63,0.74,0.86),smoothstep(0.0,0.35,y)); c=mix(c,vec3(0.30,0.47,0.72),smoothstep(0.2,0.95,y));
-  c+=vec3(1.0,0.75,0.5)*(pow(sd,10.0)*0.22+pow(sd,900.0)*0.9);
-  c=mix(c,vec3(1.0,0.93,0.88),0.5*smoothstep(0.52,0.85,fbm(vec3(d.xz/(y+0.2)*vec2(0.5,1.6),5.0),6))*smoothstep(0.03,0.25,y));
-  vec2 a=normalize(d.xz); float el=d.y/length(d.xz);
-  for(int i=0;i<5;i++){ float f=float(i); float base=0.045-f*f*0.028; float amp=0.055+f*0.028; vec3 q=vec3(a*(3.4-f*0.45),f*7.7);
-    float n=noise(q); float h=base+amp*(1.0-abs(2.0*n-1.0))*0.8+0.01*noise(q*3.0);
-    float m=1.0-smoothstep(h-0.0012,h+0.0012,el); float dep=h-el; float n2=noise(q+vec3(a.y,-a.x,0.0)*0.06);
-    float lit=0.5+0.5*clamp((n-n2)*26.0,-1.0,1.0); float crest=exp(-dep*(26.0-3.0*f));
-    float rip=sin((dep*(260.0-40.0*f)+6.0*noise(vec3(a*22.0,dep*20.0)))*1.0)*0.018*smoothstep(1.0,3.0,f);
-    vec3 s=mix(vec3(0.60,0.45,0.43),vec3(0.97,0.80,0.67),clamp(lit*0.62+crest*0.38+rip*4.0,0.0,1.0));
-    s+=(hash(vec3(gl_FragCoord.xy,f))-0.5)*0.018; c=mix(c,mix(s,vec3(0.97,0.82,0.72),(1.0-f/4.0)*0.55),m); }
-  return c;
-}
-void main(){
-  vec3 d;
-  if(uThumb==1) d=normalize(vec3(vP.x*0.9,0.14-vP.y*0.62,-1.0));
-  else { float az=vP.x*PI, el=vP.y*PI*0.5; d=vec3(sin(az)*cos(el),sin(el),-cos(az)*cos(el)); }
-  vec3 c = uKind==0?lake(d):uKind==1?moon(d):dunes(d);
-  c = c/(1.0+max(c-0.85,0.0)); // soften highlights
-  c += (hash(vec3(gl_FragCoord.xy,3.0))-0.5)/170.0; // break up color banding
-  o = vec4(clamp(c*(uKind==1?1.0:0.86),0.0,1.0),1.0);
 }"""
 }

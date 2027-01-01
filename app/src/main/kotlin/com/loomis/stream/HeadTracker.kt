@@ -27,9 +27,13 @@ class HeadTracker(context: Context) : SensorEventListener {
     private val quat = floatArrayOf(0f, 0f, 0f, 1f)
     private val rate = FloatArray(3)
     private var stamp = 0L
+    /** When the gyroscope last delivered a sample; an old rate must not keep turning the view. */
+    private var gyroStamp = 0L
     private var yawOffset = 0f
     private var recenterPending = true
 
+    /** Prediction scratch, used only by [read] on the GL thread. */
+    private val p = FloatArray(4)
     private val q = FloatArray(4)
     private val device = FloatArray(16)
     private val tmp = FloatArray(16)
@@ -53,10 +57,6 @@ class HeadTracker(context: Context) : SensorEventListener {
     /** Head rotation speed (rad/s). */
     val turnRate get() = synchronized(lock) { sqrt(rate[0] * rate[0] + rate[1] * rate[1] + rate[2] * rate[2]) }
 
-    fun correctYaw(delta: Float) {
-        yawOffset -= delta
-    }
-
     fun recenter() {
         recenterPending = true
     }
@@ -67,6 +67,7 @@ class HeadTracker(context: Context) : SensorEventListener {
         synchronized(lock) {
             if (e.sensor.type == Sensor.TYPE_GYROSCOPE) {
                 e.values.copyInto(rate, 0, 0, 3)
+                gyroStamp = e.timestamp
             } else {
                 // getQuaternionFromVector returns w,x,y,z.
                 SensorManager.getQuaternionFromVector(q, e.values)
@@ -78,13 +79,16 @@ class HeadTracker(context: Context) : SensorEventListener {
 
     /** [out]: rotation from head space to world (GL, y up). Called only from the GL thread. */
     fun read(out: FloatArray, displayRotation: Int) {
-        val p = FloatArray(4)
         synchronized(lock) {
             if (stamp == 0L) {
                 Matrix.setIdentityM(out, 0)
                 return
             }
-            val dt = ((SystemClock.elapsedRealtimeNanos() - stamp) * 1e-9f + DISPLAY_LATENCY).coerceIn(0f, 0.06f)
+            val nowNs = SystemClock.elapsedRealtimeNanos()
+            // Predict ahead by the display latency using the gyroscope, but only while gyroscope samples are
+            // actually arriving: a stale rate would keep rotating the view on its own after the sensor pauses.
+            val gyroFresh = gyroStamp != 0L && nowNs - gyroStamp < 60_000_000L
+            val dt = if (gyroFresh) ((nowNs - stamp) * 1e-9f + DISPLAY_LATENCY).coerceIn(0f, 0.04f) else 0f
             integrate(quat, rate, dt, p)
         }
         quatToMatrix(p, device)
@@ -99,6 +103,8 @@ class HeadTracker(context: Context) : SensorEventListener {
 
     companion object {
         private const val DISPLAY_LATENCY = 0.022f
+        /** Nanoseconds [read] predicts ahead (matches DISPLAY_LATENCY): the pose describes the head at now + AHEAD_NANOS. */
+        const val AHEAD_NANOS = 22_000_000L
 
         /** q * exp(w*dt/2): advance by the body-frame angular velocity. */
         fun integrate(q: FloatArray, w: FloatArray, dt: Float, out: FloatArray) {

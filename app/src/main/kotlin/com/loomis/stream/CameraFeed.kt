@@ -5,13 +5,19 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
+import android.view.Surface
 import androidx.activity.ComponentActivity
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceRequest
+import androidx.camera.core.UseCase
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -39,11 +45,52 @@ class CameraFeed(
 ) {
     /** While room scanning owns the camera, frames come from outside. */
     private val busy = AtomicBoolean()
+    /** Set every frame by the renderer: true while look-to-type is on (gaze on the keyboard), so the hand model is skipped. */
+    @Volatile var handsPaused = false
     private val worker = Executors.newSingleThreadExecutor()
     private var provider: ProcessCameraProvider? = null
     private var passthrough = false
     private var hands = false
     private var analysis: ImageAnalysis? = null
+    private var preview: Preview? = null
+
+    /** GL side of the GPU camera preview (plain Real world). Set by the host before the camera starts. */
+    @Volatile
+    var previewHost: PreviewHost? = null
+
+    /** True while the camera writes straight into the GPU texture: the bitmap [frame] is then not shown. */
+    @Volatile
+    var previewActive = false
+        private set
+
+    /** Implemented by VrActivity. The surface is made on the GL thread; callbacks arrive on the main thread. */
+    interface PreviewHost {
+        /** True when the GL side can show an external-texture preview. */
+        val previewSupported: Boolean
+        /** Creates a new surface for the camera preview; [ready] gets null if that failed. */
+        fun openCameraSurface(width: Int, height: Int, ready: (Surface?) -> Unit)
+        /** The camera stopped using [surface]: it is released on the GL thread. */
+        fun closeCameraSurface(surface: Surface)
+    }
+
+    /** Surface currently handed to the camera, and the preview it belongs to (main thread only). */
+    private var activeSurface: Surface? = null
+    private var activePreview: Preview? = null
+
+    /** Bumped whenever the camera is unbound: work handed to the worker thread by an older binding is dropped. */
+    @Volatile
+    private var generation = 0
+
+    /** Runs on the main thread. */
+    private val main = Handler(Looper.getMainLooper())
+
+    /** The GPU preview ended and CameraX didn't ask for a new surface in time: switch to the bitmap pipeline. */
+    private val fallbackCheck = Runnable {
+        if (preview != null && !previewActive) {
+            Log.w("Loomis", "camera gpu preview did not come back, using bitmap path")
+            fallback()
+        }
+    }
 
     val lock = Any()
     /** Read under [lock]. */
@@ -56,6 +103,7 @@ class CameraFeed(
     private var lastDetect = 0L
     @Volatile private var lastHand = 0L
     private var external: Bitmap? = null
+    private var handBitmap: Bitmap? = null
     private var handsFailed = false
     private var statFrames = 0
     private var statHands = 0
@@ -67,7 +115,7 @@ class CameraFeed(
         this.passthrough = passthrough
         this.hands = hands
         if (!passthrough && !hands) {
-            provider?.unbindAll()
+            unbind()
             worker.execute { pinch.reset() }
             return
         }
@@ -86,10 +134,11 @@ class CameraFeed(
     /** Keep the image upright if the display rotates to landscape later. */
     fun onRotation(rotation: Int) {
         analysis?.targetRotation = rotation
+        preview?.targetRotation = rotation
     }
 
     fun close() {
-        provider?.unbindAll()
+        unbind()
         worker.execute {
             landmarker?.close()
             landmarker = null
@@ -97,12 +146,177 @@ class CameraFeed(
         worker.shutdown()
     }
 
+    /** Main thread: stop the camera and forget the preview state. */
+    private fun unbind() {
+        // Forget the preview first: the surface result callback that unbinding causes must not look like a failure
+        // and restart the camera through the fallback.
+        val oldPreview = preview
+        preview = null
+        analysis = null
+        activeSurface = null
+        activePreview = null
+        previewActive = false
+        generation++
+        main.removeCallbacks(fallbackCheck)
+        // A picture from the bitmap pipeline must not show up later as the GPU camera's picture.
+        synchronized(lock) { frame = null }
+        oldPreview?.setSurfaceProvider(null)
+        provider?.unbindAll()
+    }
+
     private fun bind() {
         val p = provider ?: return
         val passthrough = passthrough
         val hands = hands
-        p.unbindAll()
+        unbind()
         if (!passthrough && !hands) return
+        val host = previewHost
+        if (passthrough && host != null && host.previewSupported) {
+            bindGpu(p, host, hands)
+        } else {
+            bindBitmap(p, passthrough, hands)
+        }
+    }
+
+    /**
+     * Plain real-world camera straight on the GPU: a Preview use case feeds a SurfaceTexture (external texture) that
+     * the renderer copies into its camera texture. Hand tracking, when wanted, runs on its own small stream.
+     */
+    private fun bindGpu(p: ProcessCameraProvider, host: PreviewHost, hands: Boolean) {
+        val rotation = activity.display.rotation
+        val preview = Preview.Builder()
+            .setResolutionSelector(
+                ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                    .setResolutionStrategy(
+                        ResolutionStrategy(Size(1280, 960), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER),
+                    ).build(),
+            )
+            .setTargetRotation(rotation)
+            .build()
+        this.preview = preview
+        preview.setSurfaceProvider(activity.mainExecutor) { request -> onPreviewRequest(preview, request) }
+        val useCases = ArrayList<UseCase>()
+        useCases.add(preview)
+        if (hands) {
+            val handAnalysis = ImageAnalysis.Builder()
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setResolutionSelector(
+                    ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                        .setResolutionStrategy(
+                            ResolutionStrategy(Size(640, 480), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER),
+                        ).build(),
+                )
+                .setTargetRotation(rotation)
+                .build()
+            val gen = generation
+            handAnalysis.setAnalyzer(worker) { image ->
+                image.use {
+                    if (gen != generation || handsPaused || !due()) return@use
+                    val f = upright(it) ?: return@use
+                    detect(f) { x, y, out, i ->
+                        out[i] = (x * 2 - 1) * Environment.CAM_TAN_X
+                        out[i + 1] = (1 - y * 2) * Environment.CAM_TAN_Y
+                    }
+                }
+            }
+            this.analysis = handAnalysis
+            useCases.add(handAnalysis)
+        }
+        try {
+            p.bindToLifecycle(activity, CameraSelector.DEFAULT_BACK_CAMERA, *useCases.toTypedArray())
+        } catch (e: Exception) {
+            // Motorola and some other phones refuse certain stream combinations: use the simple pipeline instead.
+            Log.w("Loomis", "camera gpu preview unavailable, using bitmap path", e)
+            unbind()
+            bindBitmap(p, true, hands)
+        }
+    }
+
+    /** Main thread: the GPU preview couldn't be shown, switch to the bitmap pipeline for the same mode. */
+    private fun fallback() {
+        val p = provider ?: return
+        main.removeCallbacks(fallbackCheck)
+        val passthrough = passthrough
+        val hands = hands
+        unbind()
+        if (!passthrough && !hands) return
+        try {
+            bindBitmap(p, passthrough, hands)
+        } catch (e: Exception) {
+            Log.e("Loomis", "camera fallback", e)
+            onError("Couldn't open the camera")
+        }
+    }
+
+    /** Main thread: CameraX asks for a surface to draw the preview on. */
+    private fun onPreviewRequest(p: Preview, request: SurfaceRequest) {
+        main.removeCallbacks(fallbackCheck)
+        val host = previewHost
+        if (host == null || !host.previewSupported || p !== preview) {
+            request.willNotProvideSurface()
+            return
+        }
+        host.openCameraSurface(request.resolution.width, request.resolution.height) { surface ->
+            // Main thread.
+            if (p !== preview) {
+                surface?.let(host::closeCameraSurface)
+                request.willNotProvideSurface()
+            } else if (surface == null) {
+                request.willNotProvideSurface()
+                fallback()
+            } else {
+                main.removeCallbacks(fallbackCheck)
+                activeSurface = surface
+                activePreview = p
+                previewActive = true
+                request.provideSurface(surface, activity.mainExecutor) { result ->
+                    if (activeSurface === surface) {
+                        activeSurface = null
+                        activePreview = null
+                        previewActive = false
+                    }
+                    host.closeCameraSurface(surface)
+                    if (p === preview && result.resultCode != SurfaceRequest.Result.RESULT_SURFACE_USED_SUCCESSFULLY) {
+                        // CameraX may only be rebuilding the session (for example after the phone was turned the other
+                        // way round) and will ask for a new surface. Fall back to the bitmap pipeline only if it doesn't.
+                        Log.w("Loomis", "camera preview ended with result " + result.resultCode)
+                        main.removeCallbacks(fallbackCheck)
+                        main.postDelayed(fallbackCheck, 1500L)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Hand image turned upright according to the sensor rotation; the source bitmap is copied into a reused one. */
+    private fun upright(image: ImageProxy): Bitmap? {
+        val source = try {
+            image.toBitmap()
+        } catch (e: Exception) {
+            Log.w("Loomis", "hand image", e)
+            return null
+        }
+        val rotation = image.imageInfo.rotationDegrees
+        val sideways = rotation % 180 != 0
+        val w = if (sideways) source.height else source.width
+        val h = if (sideways) source.width else source.height
+        val target = handBitmap?.takeIf { it.width == w && it.height == h }
+            ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { handBitmap = it }
+        val m = Matrix().apply {
+            postTranslate(-source.width / 2f, -source.height / 2f)
+            postRotate(rotation.toFloat())
+            postTranslate(w / 2f, h / 2f)
+        }
+        Canvas(target).drawBitmap(source, m, null)
+        source.recycle()
+        return target
+    }
+
+    /** The original pipeline: every camera frame is turned into a bitmap and uploaded; also used as fallback. */
+    private fun bindBitmap(p: ProcessCameraProvider, passthrough: Boolean, hands: Boolean) {
         val size = if (passthrough) Size(1280, 960) else Size(640, 480)
         val analysis = ImageAnalysis.Builder()
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
@@ -117,8 +331,10 @@ class CameraFeed(
             .setTargetRotation(activity.display.rotation)
             .build()
         this.analysis = analysis
+        val gen = generation
         analysis.setAnalyzer(worker) { image ->
             image.use {
+                if (gen != generation) return@use
                 store(it)
                 if (passthrough) onFrame()
                 if (hands && due()) frame?.let { f ->
@@ -177,6 +393,10 @@ class CameraFeed(
         val ok = runCatching {
             worker.execute {
                 try {
+                    if (handsPaused) {
+                        pinch.lost()
+                        return@execute
+                    }
                     val bitmap = external?.takeIf { it.width == w && it.height == h }
                         ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { external = it }
                     handPixels!!.rewind()

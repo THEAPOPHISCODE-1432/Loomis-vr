@@ -18,6 +18,7 @@ import android.view.MotionEvent
 import android.view.Surface
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
 
 /**
@@ -32,6 +33,11 @@ class ShellService(base: Context) : IShellService.Stub() {
 
     private val context = ShellContext(base)
     private val displays = ConcurrentHashMap<Int, VirtualDisplay>()
+
+    // System-keyboard watcher (used by the VR keyboard to replace the phone's own keyboard inside app windows).
+    private val imeWatch = AtomicBoolean(false)
+    @Volatile private var imeShownDisplay = 0
+    @Volatile private var imeThread: Thread? = null
 
     private val inputManager = service("input", "android.hardware.input.IInputManager")
     private val inject = inputManager.javaClass.getMethod(
@@ -174,6 +180,86 @@ class ShellService(base: Context) : IShellService.Stub() {
             ),
             displayId,
         )
+    }
+
+    override fun watchIme(on: Boolean) {
+        imeWatch.set(on)
+        if (!on) imeShownDisplay = 0
+        if (on && imeThread == null) {
+            imeThread = Thread({ watchImeLoop() }, "LoomisImeWatch").apply { isDaemon = true; start() }
+        }
+    }
+
+    override fun takeImeShownDisplay(): Int {
+        if (!imeWatch.get()) return 0
+        val d = imeShownDisplay
+        imeShownDisplay = 0
+        return d
+    }
+
+    /**
+     * Polls "dumpsys input_method" on a helper thread (never on the GL thread) while [imeWatch] is on and
+     * caches the virtual display on which the system keyboard is actually showing: mInputShown=true and
+     * mImeWindowVis bit 0 (shown) set, on a display this service created. A dumpsys failure just means
+     * "not shown" this time; it never touches the displays or the app.
+     *
+     * Only a fresh show is reported: after the VR side hides the system keyboard with BACK, the system needs
+     * a moment to take it down and dumpsys keeps reporting it as shown for a while. Reporting only the change
+     * from hidden to shown (edge) means that lingering reading is never mistaken for the keyboard popping up
+     * again, so no second BACK is sent that would leave the app or close the field.
+     */
+    private fun watchImeLoop() {
+        var lastShown = 0
+        var hiddenPolls = 0
+        while (true) {
+            try {
+                if (!imeWatch.get()) {
+                    imeShownDisplay = 0
+                    lastShown = 0
+                    hiddenPolls = 0
+                    Thread.sleep(80)
+                    continue
+                }
+                var vis = 0
+                var input = false
+                var token = 0
+                var target = 0
+                val p = ProcessBuilder("dumpsys", "input_method").redirectErrorStream(true).start()
+                p.inputStream.bufferedReader().use { r ->
+                    while (true) {
+                        val line = r.readLine() ?: break
+                        val s = line.trim()
+                        when {
+                            s.startsWith("mImeWindowVis=") -> vis = s.substringAfter('=').trim().toIntOrNull() ?: 0
+                            s.startsWith("mInputShown=") -> input = s.endsWith("true")
+                            s.startsWith("mCurTokenDisplayId=") -> token = s.substringAfter('=').trim().toIntOrNull() ?: 0
+                            s.startsWith("mDisplayIdToShowIme=") -> target = s.substringAfter('=').trim().toIntOrNull() ?: 0
+                        }
+                    }
+                }
+                p.waitFor(500, TimeUnit.MILLISECONDS)
+                val shownOn = if (input && (vis and 1) != 0) (if (token != 0) token else target) else 0
+                if (shownOn != 0) {
+                    hiddenPolls = 0
+                    if (lastShown == 0 && displays.containsKey(shownOn)) {
+                        Log.i(TAG, "ime watch: shown on $shownOn (vis=$vis token=$token target=$target)")
+                        imeShownDisplay = shownOn
+                    }
+                    lastShown = shownOn
+                } else {
+                    // Re-arm only after two clear "hidden" readings in a row, so a one-poll flicker while the
+                    // system keyboard is going away is not taken for a new show.
+                    hiddenPolls++
+                    if (hiddenPolls >= 2) lastShown = 0
+                }
+                Thread.sleep(150)
+            } catch (e: InterruptedException) {
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "ime watch", e)
+                runCatching { Thread.sleep(250) }
+            }
+        }
     }
 
     private fun send(event: InputEvent, displayId: Int) {

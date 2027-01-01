@@ -19,4 +19,9 @@ interface IShellService {
     oneway void touch(int displayId, int action, float x, float y, long downTime) = 7;
     oneway void scroll(int displayId, float x, float y, float h, float v) = 8;
     oneway void key(int displayId, int action, int keyCode, int metaState) = 9;
+
+    /** Starts/stops watching whether the system keyboard is showing on one of our virtual displays. */
+    oneway void watchIme(boolean on) = 10;
+    /** Display id on which the system keyboard is showing right now (0 = none); consumed on read. */
+    int takeImeShownDisplay() = 11;
 }

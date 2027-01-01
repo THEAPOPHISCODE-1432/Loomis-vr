@@ -6,17 +6,31 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Typeface
 import android.text.TextPaint
 import android.text.TextUtils
 import kotlin.math.ceil
 
 class Tex(val id: Int, val width: Int, val height: Int)
 
-enum class Glyph { APPS, ENVIRONMENT, SETTINGS, EXIT, CLOSE, BACK, ROTATE, MINUS, PLUS, NEAR, FAR, CORNER, CINEMA, ARRANGE, RECENTER, IMMERSE, SCREEN }
+enum class Glyph { APPS, ENVIRONMENT, SETTINGS, EXIT, CLOSE, BACK, ROTATE, MINUS, PLUS, NEAR, FAR, CORNER, CINEMA, ARRANGE, RECENTER, IMMERSE, SCREEN, KEYBOARD, SHIFT, DELETE, MIC, EMOJI }
 
 /** Renders text and icons into textures; the same text is never rendered twice. */
 class TextPainter(context: Context) {
     private val font = context.resources.getFont(R.font.inter)
+    /**
+     * San Francisco Pro Display for the floating keyboard (the user's font files, bundled in assets/fonts):
+     * Regular, Medium and Bold (the archive has no upright Semibold). Static files, so no fontVariationSettings.
+     */
+    private val sfFonts: Array<Typeface> by lazy {
+        arrayOf("sf_pro_regular.otf", "sf_pro_medium.otf", "sf_pro_bold.otf")
+            .map { Typeface.createFromAsset(context.assets, "fonts/$it") }.toTypedArray()
+    }
+
+    /** SF Pro Display face index for [weight]: Regular below 500, Medium 500..699, Bold from 700. */
+    private fun sfFace(weight: Int): Int = when { weight >= 700 -> 2; weight >= 500 -> 1; else -> 0 }
     private val cache = object : LinkedHashMap<String, Tex>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: Map.Entry<String, Tex>): Boolean {
             if (size <= 400) return false
@@ -26,13 +40,20 @@ class TextPainter(context: Context) {
     }
     private val glyphs = HashMap<Glyph, Tex>()
 
-    fun text(value: String, weight: Int = 500, maxEm: Float = 40f): Tex = cache.getOrPut("$weight|$maxEm|$value") {
+    /** Renders [value] with the UI font (Inter), or with SF Pro Display when [sf] is true (the keyboard). */
+    fun text(value: String, weight: Int = 500, maxEm: Float = 40f, sf: Boolean = false): Tex = cache.getOrPut("${if (sf) "sf" + sfFace(weight) else "ui" + weight}|$maxEm|$value") {
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = font
-            fontVariationSettings = "'wght' $weight"
+            if (sf) {
+                typeface = sfFonts[sfFace(weight)]
+                // Lighter shadow than the UI labels: SF Pro stays crisp on the 3D keycaps.
+                setShadowLayer(4.5f, 0f, 1.2f, 0x99000000.toInt())
+            } else {
+                typeface = font
+                fontVariationSettings = "'wght' $weight"
+                setShadowLayer(7f, 0f, 1f, 0xE6000000.toInt())
+            }
             textSize = PX
             color = Color.WHITE
-            setShadowLayer(7f, 0f, 1f, 0xE6000000.toInt())
         }
         val line = TextUtils.ellipsize(value, paint, maxEm * PX, TextUtils.TruncateAt.END).toString()
         val m = paint.fontMetrics
@@ -112,6 +133,34 @@ class TextPainter(context: Context) {
                 c.drawRoundRect(10f, 18f, 86f, 60f, 8f, 8f, line)
                 c.drawLine(48f, 60f, 48f, 79f, line)
                 c.drawLine(30f, 80f, 66f, 80f, line)
+            }
+            Glyph.KEYBOARD -> {
+                c.drawRoundRect(8f, 24f, 88f, 74f, 10f, 10f, line)
+                for (row in 0..1) for (col in 0..4) c.drawPoint(24f + col * 12f, 38f + row * 12f, fill.apply { strokeWidth = 8f })
+                c.drawLine(28f, 64f, 68f, 64f, line)
+            }
+            Glyph.SHIFT -> c.drawPath(Path().apply {
+                moveTo(48f, 18f); lineTo(80f, 52f); lineTo(62f, 52f); lineTo(62f, 76f); lineTo(34f, 76f); lineTo(34f, 52f); lineTo(16f, 52f); close()
+            }, line)
+            Glyph.DELETE -> {
+                // Backspace: a left-pointing tag with an X inside, nearly square like the reference icon.
+                c.drawPath(Path().apply { moveTo(30f, 16f); lineTo(82f, 16f); lineTo(82f, 80f); lineTo(30f, 80f); lineTo(10f, 48f); close() }, line)
+                c.drawLine(46f, 35f, 66f, 61f, line)
+                c.drawLine(66f, 35f, 46f, 61f, line)
+            }
+            Glyph.MIC -> {
+                c.drawRoundRect(38f, 10f, 58f, 52f, 10f, 10f, fill)
+                c.drawArc(android.graphics.RectF(26f, 24f, 70f, 62f), 0f, 180f, false, line)
+                c.drawLine(48f, 62f, 48f, 80f, line)
+                c.drawLine(36f, 82f, 60f, 82f, line)
+            }
+            Glyph.EMOJI -> {
+                // Filled smiley like the reference icon: a white disc with the eyes and the open smile cut out.
+                c.drawCircle(48f, 48f, 33f, fill)
+                val cut = Paint(line).apply { style = Paint.Style.FILL; xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR) }
+                c.drawCircle(36f, 39f, 5f, cut)
+                c.drawCircle(60f, 39f, 5f, cut)
+                c.drawArc(android.graphics.RectF(29f, 42f, 67f, 68f), 0f, 180f, true, cut)
             }
         }
         upload(bitmap)

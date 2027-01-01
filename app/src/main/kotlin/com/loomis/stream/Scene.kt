@@ -5,6 +5,7 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES30.*
 import android.opengl.Matrix
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import java.text.DateFormat
 import java.util.Date
@@ -38,9 +39,15 @@ class Scene(
         fun rescan()
         /** Stores the room map text (private app storage) so later sessions can find the room again. */
         fun saveRoom(text: String)
+        /** Window layout saved by an earlier session (text), or null. */
+        fun loadLayout(): String?
+        /** Stores the window layout text in private app storage; null removes it. */
+        fun saveLayout(text: String?)
         /** Retries if the shell service hasn't started. */
         fun reconnect()
         fun volume(step: Int): String
+        /** Plays a short generated key click: 0 letter, 1 space, 2 delete, 3 other. */
+        fun keySound(kind: Int)
         fun exit()
         /** Runs [block] on the GL thread; safe to call from worker threads. */
         fun onGl(block: () -> Unit)
@@ -53,25 +60,64 @@ class Scene(
     private val unit = Gl.buffer(floatArrayOf(-.5f, -.5f, .5f, -.5f, -.5f, .5f, .5f, .5f))
     val environment = Environment(::drawUnit, context.applicationContext.assets)
     private val text = TextPainter(context)
+    /** Floating keyboard (visionOS style) that types into the focused app window. */
+    private val kb = Keyboard(text, ::sendKeyToApp, ::keyClick, ::toast)
 
-    private val home = Panel(dist = 2f)
-    private val tabs = Panel(yaw = 29f, dist = 2f)
-    private val status = Panel(pitch = 19.5f, dist = 2f)
-    private val toast = Panel(pitch = -17f, dist = 1.5f)
-    private val scan = Panel(pitch = -11f, dist = 1.6f)
+    private val home = Panel(dist = 2f).apply { pop = true }
+    private val tabs = Panel(yaw = 29f, dist = 2f).apply { pop = true }
+    private val status = Panel(pitch = STATUS_PITCH, dist = 2f).apply { pop = true }
+    private val toast = Panel(pitch = -21f, dist = 1.5f).apply { pop = true }
+    private val scan = Panel(pitch = -11f, dist = 1.6f).apply { pop = true }
     /** Small menu that opens above the hand when the palm faces the user. */
-    private val wrist = Panel(dist = 1.2f)
+    private val wrist = Panel(dist = 1.2f).apply { pop = true }
+    /** Distance of the home view (app library) from the eyes, in meters. */
+    private val HOME_DIST = 1.8f
+    /** Reused per-frame arrays and lists: the frame loop should not allocate. */
+    private val framePanels = arrayOf(home, tabs, status, toast, scan, wrist)
+    private val homeUi = arrayOf(home, tabs, status)
+    private val drawPrograms = arrayOf(quad, quadExternal)
+    private val panelList = ArrayList<Panel>()
+    private val homeDir = FloatArray(3)
     private var wristUntil = 0L
     private var palmSince = 0L
     /** Window in cinema mode and its previous placement (position, yaw, pitch, scale, distance, moved by user). */
     private var cinema: Window3D? = null
     private var cinemaBack = FloatArray(8)
-    /** Share of the real world turned into the virtual environment (percent). */
-    private var immersion = 0
+    /** Scratch for where the pointer ray meets the keyboard plane. */
+    private val kbTmp = FloatArray(3)
+    private val tipDir = FloatArray(3)
     private var scanning = false
-    /** Looking for the room saved on an earlier scan (no scan UI, falls back to [startScan] on timeout). */
+    /** Looking for the room saved on an earlier scan, silently in the background (no panel, the home view stays usable). */
     private var locating = false
-    private var scanShown = -1
+    /** The user stopped the search on purpose (Back): a camera resume does not start it again by itself. */
+    private var locateStopped = false
+    /** Plane finding state last requested from Room: heat or leaving the room view turns it off after the room is known. */
+    private var planesWanted = false
+    /** When the learned room model was last written to storage (uptime ms). */
+    private var learnSavedAt = 0L
+    /** What the scan panel was last built for; rebuilt when the progress, hint or found list changes. */
+    private var scanKey = ""
+    /** The user pressed "Save anyway" on a thin room scan. */
+    private var scanConfirm = false
+    /** True on the previous frame when the room tracker was active (detects the room becoming ready). */
+    private var roomWasActive = false
+    /** Window placements of the last session (room frame), applied once the room is locked. */
+    private var savedLayout: List<PlacedWindow> = emptyList()
+    private var layoutApplied = false
+    /** Saved placements copied from [savedLayout] and still waiting (Shizuku connection, app list, free slots). */
+    private val restorePending = ArrayList<PlacedWindow>()
+    /** True once [restorePending] has been filled from [savedLayout]. */
+    private var restoreStarted = false
+    /** The "saved windows need Shizuku" toast was shown already. */
+    private var restoreNag = false
+    /** Scratch direction for [place]. */
+    private val placeDir = FloatArray(3)
+    /** When the window layout last changed (uptime ms); 0 = saved. */
+    private var layoutDirtyAt = 0L
+    /** System-keyboard watcher state for the auto-popup floating keyboard. */
+    private var imeWatching = false
+    private var nextImeCheck = 0L
+    private var imeBackAt = 0L
     private var toastText = ""
     private val wallProgram = Program(Shaders.WALL_V, Shaders.WALL_F)
     private var wallAlpha = 0f
@@ -80,12 +126,20 @@ class Scene(
     private var tab = Tab.APPS
     private var page = 0
     private var pageAnim = 0f
+    private var pageV = 0f
     private var pageCount = 1
-    private var statusText = ""
+    private var statusKey = -1L
+    private var statusClock = ""
+    private var statusShownClock = ""
+    private var statusClockAt = 0L
+    private val clockFormat = DateFormat.getTimeInstance(DateFormat.SHORT)
+    private var scanShownAt = 0L
     /** Preview textures by environment kind (the camera slot stays unused). */
     private val thumbnails = IntArray(Environment.MAX_KIND + 1)
 
     private val windows = ArrayList<Window3D>()
+    /** Closed windows that are still playing their zoom-out/fade animation (texture released when it ends). */
+    private val closing = ArrayList<Window3D>()
     private var focused: Window3D? = null
     private var homeVisible = true
     private var waiting: AppEntry? = null
@@ -99,12 +153,17 @@ class Scene(
     private var pcHiddenSince = 0L
 
     // Pointer
-    private class Hit(val panel: Panel, val element: Element?, val x: Float, val y: Float, val t: Float)
+    private class Hit(var panel: Panel, var element: Element?, var x: Float, var y: Float, var t: Float)
 
     private val ray = floatArrayOf(0f, 0f, -1f)
     private var pointerActive = true
+    /** Filled in place by [pick] every frame; [pressed] gets its own copy, so no hit object is allocated per frame. */
+    private val hitBuf = Hit(home, null, 0f, 0f, 0f)
     private var hit: Hit? = null
     private var pressed: Hit? = null
+    /** Element that keeps the highlight while the pointer stays on (or just beside) it; stops edge flicker. */
+    private var lockPanel: Panel? = null
+    private var lockElement: Element? = null
     private var isDown = false
     private var downAt = 0L
     private var longFired = false
@@ -116,6 +175,8 @@ class Scene(
     private var pressPitch = 0f
     /** Head position in the room. */
     private val eye = FloatArray(3)
+    /** World-to-head rotation (transpose of the head matrix), for the blurred glass backdrop. */
+    private val headInv = FloatArray(16)
     // Hand: the target arrives from the camera at ~30/s; the pointer eases toward it every frame.
     private var handSeen = false
     private var handFresh = false
@@ -131,8 +192,18 @@ class Scene(
     private val handShift = FloatArray(2)
     private var handDepth = 0f
     private var depthAtPress = 0f
+    /** Direct fingertip typing on the floating keyboard (index fingertip reaching the glass). */
+    private val fingerTap = FingerTap()
+    private var fingerOn = false
+    private var fingerLogAt = 0L
+    private val anchorTmp = FloatArray(3)
     private val headNow = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private var headGaze = false
+    /** Look-to-type: the gaze is on the floating keyboard, so the pointer follows the gaze and the hand is ignored. */
+    private var gazeTyping = false
+    /** The head's own ray of this frame (where the user looks), kept apart from the pointer ray. */
+    private val headRay = FloatArray(3)
+    private val gazeTmp = FloatArray(3)
     private var gazeStart: FloatArray? = null
     private var dwell = 0f
     private var dwellElement: Element? = null
@@ -141,15 +212,19 @@ class Scene(
 
     private val tmp = FloatArray(3)
     private val model = FloatArray(16)
-    private val headInv = FloatArray(16)
+    // Draw state cache: avoids switching programs or rebinding texture unit 1 when it would not change.
+    private var curProgram = 0
+    private var curTex1 = -1
+    private var curTex1Ext = false
     private val identity = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
 
     init {
-        for (i in thumbnails.indices) if (i != Environment.CAMERA) thumbnails[i] = environment.thumbnail(i)
+        for (i in thumbnails.indices) if (Environment.isValid(i) && i != Environment.CAMERA) thumbnails[i] = environment.thumbnail(i)
         environment.select(prefs.environment)
         PcStreamProtocol.parseAddress(prefs.pcAddress)?.let { (h, p) -> pcHost = h; pcPort = p }
         buildTabs()
         buildHome()
+        savedLayout = SpatialStore.parseLayout(host.loadLayout()) ?: emptyList()
         if (prefs.pcAuto) openPc()
     }
 
@@ -158,6 +233,8 @@ class Scene(
     fun setApps(list: List<AppEntry>) {
         apps = list
         buildHome()
+        // App windows from the last session can only be reopened once the app list is here.
+        if (room.worldLocked) restoreWindows()
     }
 
     private fun label(panel: Panel, value: String, x: Float, y: Float, em: Float, weight: Int = 500, maxEm: Float = 40f, align: Float = 0f, alpha: Float = 1f): Element {
@@ -172,7 +249,11 @@ class Scene(
 
     private fun button(panel: Panel, glyph: Glyph, x: Float, y: Float, size: Float, selected: Boolean = false, glass: Boolean = false, action: () -> Unit) {
         val base = if (glass) Element(x, y, size, size, Shaders.GLASS).apply { color = floatArrayOf(0f, 0f, 0f, 0f) }
-        else Element(x, y, size, size, Shaders.SOLID).apply { color = floatArrayOf(1f, 1f, 1f, if (selected) 0.28f else 0f) }
+        else Element(x, y, size, size, Shaders.SOLID).apply {
+            // Selected tab: a soft white capsule. The highlight eases over from the old tab to the new one.
+            color = floatArrayOf(1f, 1f, 1f, if (selected) 0.28f else 0f)
+            colorTo = floatArrayOf(1f, 1f, 1f, if (selected) 0.28f else 0f)
+        }
         base.radius = size / 2
         base.onClick = action
         panel.add(base)
@@ -180,13 +261,27 @@ class Scene(
     }
 
     private fun buildTabs(): Unit = tabs.rebuild {
-        tabs.add(Element(0f, 0f, 0.19f, 0.89f, Shaders.GLASS).apply { radius = 0.095f; color = floatArrayOf(0f, 0f, 0f, 0f) })
-        button(tabs, Glyph.APPS, 0f, 0.34f, 0.15f, tab == Tab.APPS) { show(Tab.APPS) }
-        button(tabs, Glyph.SCREEN, 0f, 0.17f, 0.15f, tab == Tab.PC) { show(Tab.PC) }
-        button(tabs, Glyph.ENVIRONMENT, 0f, 0f, 0.15f, tab == Tab.ENVIRONMENTS) { show(Tab.ENVIRONMENTS) }
-        button(tabs, Glyph.SETTINGS, 0f, -0.17f, 0.15f, tab == Tab.SETTINGS) { show(Tab.SETTINGS) }
-        button(tabs, Glyph.EXIT, 0f, -0.34f, 0.15f) { host.exit() }
+        tabs.add(Element(0f, 0f, 0.19f, 0.92f, Shaders.GLASS).apply { radius = 0.095f; color = floatArrayOf(0f, 0f, 0f, 0f) })
+        // Five buttons: no keyboard icon. The keyboard opens by itself when a window wants typing.
+        button(tabs, Glyph.APPS, 0f, 0.29f, 0.138f, tab == Tab.APPS) { show(Tab.APPS) }
+        button(tabs, Glyph.SCREEN, 0f, 0.145f, 0.138f, tab == Tab.PC) { show(Tab.PC) }
+        button(tabs, Glyph.ENVIRONMENT, 0f, 0f, 0.138f, tab == Tab.ENVIRONMENTS) { show(Tab.ENVIRONMENTS) }
+        button(tabs, Glyph.SETTINGS, 0f, -0.145f, 0.138f, tab == Tab.SETTINGS) { show(Tab.SETTINGS) }
+        button(tabs, Glyph.EXIT, 0f, -0.29f, 0.138f) { host.exit() }
     }
+
+    /** Shows or hides the floating keyboard. */
+    fun toggleKeyboard() {
+        if (kb.visible) kb.close()
+        else {
+            val target = (focused as? AppWindow)?.takeIf { !it.closed && !homeVisible }
+            kb.open(headYaw())
+            if (target == null) toast("No app window focused: keys fill the preview until an app is in front")
+        }
+        buildTabs()
+    }
+
+    private fun headYaw() = deg(atan2(headNow[8], headNow[10]))
 
     private fun show(next: Tab) {
         tab = next
@@ -225,6 +320,7 @@ class Scene(
                     tex = app.backTex
                     front = app.frontTex
                     lift = 0.07f
+                    grow = 0.055f
                     hitPad = 0.03f
                     page = p
                     onClick = { open(app) }
@@ -257,20 +353,22 @@ class Scene(
         // When wrapping, don't slide past every page: the new page enters from one side.
         if (target < 0) pageAnim = next + 1f
         else if (target >= pageCount) pageAnim = next - 1f
+        pageV = 0f
         page = next
         buildHome()
     }
 
     private fun buildEnvironments() {
-        // 3 columns: the procedural environments, the photo panoramas, the 360° videos, then the real world camera.
-        val entries = listOf(0 to "Lake", 1 to "Moon", 2 to "Dunes") +
-            Environment.PHOTO_NAMES.mapIndexed { i, name -> (Environment.PHOTO_BASE + i) to name } +
+        // 3 columns: the photo panoramas, the 360° videos, then the real world camera. The rows are centred
+        // on the same spot the taller grid used (-0.33), so the tab looks steady; the real world stays last.
+        val entries = Environment.PHOTO_NAMES.mapIndexed { i, name -> (Environment.PHOTO_BASE + i) to name } +
             Environment.VIDEO_NAMES.mapIndexed { i, name -> (Environment.VIDEO_BASE + i) to name } +
             (Environment.CAMERA to "Real world")
+        val rows = (entries.size + 2) / 3
+        val top = -0.33f + (rows - 1) * 0.285f / 2f
         entries.forEachIndexed { i, (kind, name) ->
             val x = ((i % 3) - 1) * 0.46f
-            // 14 cards in 5 rows; the tighter row pitch keeps the whole grid within one view.
-            val y = 0.24f - (i / 3) * 0.285f
+            val y = top - (i / 3) * 0.285f
             val card = if (kind != Environment.CAMERA) Element(x, y, 0.42f, 0.2625f, Shaders.IMAGE).apply { tex = thumbnails[kind] }
             else Element(x, y, 0.42f, 0.2625f, Shaders.GLASS).apply { color = floatArrayOf(0f, 0f, 0f, 0f) }
             card.radius = 0.045f
@@ -278,7 +376,6 @@ class Scene(
             card.onClick = {
                 prefs.environment = kind
                 environment.select(kind)
-                if (kind != Environment.CAMERA) { immersion = 0; environment.immersion = 0f }
                 host.settingsChanged()
                 buildHome()
             }
@@ -286,50 +383,10 @@ class Scene(
             val selected = prefs.environment == kind
             label(home, if (selected) "● $name" else name, x, y - 0.088f, 0.036f, 650).apply { z = 0.01f; lift = 0.05f }
         }
-        if (prefs.environment != Environment.CAMERA) return
-        // Gradually turns the real world into the selected landscape.
-        val y = -0.56f
-        home.add(Element(0f, y, 1.26f, 0.14f, Shaders.GLASS).apply { radius = 0.07f; color = floatArrayOf(0f, 0f, 0f, 0f) })
-        label(home, "Blend", -0.57f, y, 0.042f, 600, align = -1f).z = 0.005f
-        for ((k, name) in listOf("Lake", "Moon", "Dunes").withIndex()) {
-            val x = -0.2f + k * 0.17f
-            home.add(Element(x, y, 0.15f, 0.085f, Shaders.SOLID).apply {
-                radius = 0.0425f
-                color = floatArrayOf(1f, 1f, 1f, if (prefs.blendKind == k) 0.32f else 0.1f)
-                hitPad = 0.01f
-                onClick = {
-                    prefs.blendKind = k
-                    environment.immersionKind = k
-                    if (immersion == 0) setImmersion(50)
-                    buildHome()
-                }
-            })
-            label(home, name, x, y, 0.036f, 600).z = 0.008f
-        }
-        for ((glyph, x, d) in listOf(Triple(Glyph.MINUS, 0.3f, -25), Triple(Glyph.PLUS, 0.55f, 25))) {
-            home.add(Element(x, y, 0.095f, 0.095f, Shaders.SOLID).apply {
-                radius = 0.0475f
-                color = floatArrayOf(1f, 1f, 1f, 0.14f)
-                hitPad = 0.012f
-                onClick = { setImmersion(immersion + d); buildHome() }
-            })
-            home.add(Element(x, y, 0.048f, 0.048f, Shaders.IMAGE).apply { tex = text.glyph(glyph).id; z = 0.008f })
-        }
-        label(home, "$immersion%", 0.425f, y, 0.04f, 650).z = 0.005f
-    }
-
-    /** How much of the real world turns into the landscape; when raised from 0 it starts from the current gaze direction. */
-    private fun setImmersion(percent: Int) {
-        val next = percent.coerceIn(0, 100)
-        if (prefs.environment != Environment.CAMERA) return
-        if (immersion == 0 && next > 0) environment.immersionToward(deg(atan2(headNow[8], headNow[10])))
-        immersion = next
-        environment.immersionKind = prefs.blendKind
-        environment.immersion = next / 100f
     }
 
     private fun buildSettings() {
-        val rows = 11
+        val rows = 12
         val rowH = 0.118f
         val w = 1.36f
         home.add(Element(0f, 0f, w, rows * rowH + 0.08f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
@@ -342,13 +399,21 @@ class Scene(
         fun toggle(title: String, value: Boolean, set: (Boolean) -> Unit) {
             val y = rowY()
             label(home, title, -w / 2 + 0.09f, y, 0.047f, align = -1f).z = 0.005f
+            val onColor = floatArrayOf(0.2f, 0.78f, 0.35f, 1f)
+            val offColor = floatArrayOf(1f, 1f, 1f, 0.18f)
             home.add(Element(w / 2 - 0.15f, y, 0.15f, 0.085f, Shaders.SOLID).apply {
                 radius = 0.0425f
-                color = if (value) floatArrayOf(0.2f, 0.78f, 0.35f, 1f) else floatArrayOf(1f, 1f, 1f, 0.18f)
+                // The track colour eases between grey and green and the knob slides across (see Panel.update).
+                color = (if (value) onColor else offColor).copyOf()
+                colorTo = if (value) onColor else offColor
                 hitPad = 0.02f
                 onClick = { set(!value); changed() }
             })
-            home.add(Element(w / 2 - 0.15f + if (value) 0.0325f else -0.0325f, y, 0.07f, 0.07f, Shaders.SOLID).apply { radius = 0.035f; z = 0.01f })
+            val knobX = w / 2 - 0.15f + if (value) 0.0325f else -0.0325f
+            home.add(Element(knobX, y, 0.07f, 0.07f, Shaders.SOLID).apply {
+                radius = 0.035f; z = 0.01f
+                xTarget = knobX; xNow = knobX
+            })
         }
         fun stepper(title: String, value: String, change: (Int) -> Unit) {
             val y = rowY()
@@ -370,6 +435,7 @@ class Scene(
         toggle("VR headset view", prefs.stereo) { prefs.stereo = it }
         toggle("Wrist menu (turn your palm toward you)", prefs.wristMenu) { prefs.wristMenu = it }
         toggle("Record demo video (flat, 1080p)", prefs.demo) { prefs.demo = it }
+        toggle("Keyboard click sounds", prefs.keySound) { prefs.keySound = it }
         stepper("Volume", host.volume(0)) { host.volume(it) }
         stepper("Eye distance (IPD)", "${prefs.ipdMm} mm") { prefs.ipdMm += it }
         stepper("Field of view", "${100 * 42 / prefs.lensMm}%") { prefs.lensMm -= it * 2 }
@@ -382,12 +448,14 @@ class Scene(
         })
         label(home, "Recenter", if (room.active) -0.3f else 0f, y, 0.045f, 600).z = 0.008f
         if (room.active) {
+            // A saved room that isn't locked yet can be looked for again without scanning a new one.
+            val find = room.hasSavedMap && !room.worldLocked
             home.add(Element(0.3f, y, 0.52f, 0.1f, Shaders.SOLID).apply {
                 radius = 0.05f
                 color = floatArrayOf(1f, 1f, 1f, 0.16f)
-                onClick = { host.rescan() }
+                onClick = { if (find) startLocate() else host.rescan() }
             })
-            label(home, "Rescan room", 0.3f, y, 0.042f, 600).z = 0.008f
+            label(home, if (find) "Find room" else "Rescan room", 0.3f, y, 0.042f, 600).z = 0.008f
         }
     }
 
@@ -436,22 +504,30 @@ class Scene(
         val y = -0.3f
         val auto = prefs.pcAuto
         label(home, "Open PC screen when VR starts", -w / 2 + 0.09f, y, 0.042f, align = -1f).z = 0.005f
+        val autoOn = floatArrayOf(0.2f, 0.78f, 0.35f, 1f)
+        val autoOff = floatArrayOf(1f, 1f, 1f, 0.18f)
         home.add(Element(w / 2 - 0.15f, y, 0.15f, 0.085f, Shaders.SOLID).apply {
             radius = 0.0425f
-            color = if (auto) floatArrayOf(0.2f, 0.78f, 0.35f, 1f) else floatArrayOf(1f, 1f, 1f, 0.18f)
+            // Same animated switch as in Settings: the colour eases and the knob slides across.
+            color = (if (auto) autoOn else autoOff).copyOf()
+            colorTo = if (auto) autoOn else autoOff
             hitPad = 0.02f
             onClick = { prefs.pcAuto = !auto; host.settingsChanged(); buildHome() }
         })
-        home.add(Element(w / 2 - 0.15f + if (auto) 0.0325f else -0.0325f, y, 0.07f, 0.07f, Shaders.SOLID).apply { radius = 0.035f; z = 0.01f })
+        val autoKnob = w / 2 - 0.15f + if (auto) 0.0325f else -0.0325f
+        home.add(Element(autoKnob, y, 0.07f, 0.07f, Shaders.SOLID).apply {
+            radius = 0.035f; z = 0.01f
+            xTarget = autoKnob; xNow = autoKnob
+        })
     }
 
     /** Opens the PC screen window, or brings it back to the front if it is already open. */
     private fun openPc() {
         pcWindow?.takeIf { !it.closed }?.let { win ->
+            // Already placed in the room: bring it to the front, but never move it.
             windows.remove(win)
             windows.add(win)
-            win.movedByUser = false
-            arrange()
+            focused = win
             setHome(false)
             return
         }
@@ -464,6 +540,19 @@ class Scene(
             toast("Up to $MAX_WINDOWS windows can be open. Close one first")
             return
         }
+        val win = createPcWindow() ?: return
+        pcFailuresSeen = 0
+        windows.add(win)
+        buildWindow(win)
+        win.setActive(true)
+        arrange()
+        win.panel.settle()
+        setHome(false)
+    }
+
+    /** Makes a PC screen window (not yet added to [windows]). */
+    private fun createPcWindow(): PcWindow? {
+        if (pcHost.isEmpty()) return null
         val win = PcWindow(pcHost, pcPort, host::onGl)
         win.onChanged = {
             if (!closedPc(win)) {
@@ -476,14 +565,8 @@ class Scene(
                 }
             }
         }
-        pcFailuresSeen = 0
         pcWindow = win
-        windows.add(win)
-        buildWindow(win)
-        win.setActive(true)
-        arrange()
-        win.panel.settle()
-        setHome(false)
+        return win
     }
 
     private fun closedPc(win: PcWindow) = win.closed || pcWindow !== win
@@ -497,9 +580,13 @@ class Scene(
         pcWindow?.takeIf { !it.closed }?.setActive(true)
     }
 
-    /** VR is going to the background: freeze a video environment so its picture and sound stop. */
+    /** VR is going to the background: freeze a video environment and store where the windows were left. */
     fun onVrPause() {
         environment.pauseVideo()
+        // Keep what was learned about the room so far (still on this thread: Room may only be read from GL thread).
+        saveLearnedNow()
+        // Leaving the app: remember every window's place in the room. It is reopened there when the room locks again.
+        if (layoutDirtyAt != 0L) saveLayoutNow()
     }
 
     fun onVrResume() {
@@ -507,16 +594,34 @@ class Scene(
     }
 
     private fun refreshStatus() {
-        val time = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date())
-        val hand = if (room.active && !room.tracked) "   ·   Finding position" else if (!prefs.hands) "" else if (handSeen) "   ·   Hand visible" else "   ·   Looking for hand"
-        val value = "$time   ·   ${thermal.batteryPercent}%   ·   ${thermal.batteryTemp.toInt()}°C" + hand +
-            if (windows.isNotEmpty()) "|w" else ""
-        if (value == statusText) return
-        statusText = value
+        // The clock text is formatted at most once a second (not once a frame), and everything the pill shows is
+        // packed into one key so the caption is only built and the pill only rebuilt when something changed.
+        val now = SystemClock.uptimeMillis()
+        if (now >= statusClockAt) {
+            statusClock = clockFormat.format(Date(now))
+            statusClockAt = now + 1000L
+        }
+        val hand = if (room.active && !room.tracked) 1 else if (!prefs.hands) 0 else if (handSeen) 2 else 3
+        // A silent room search runs in the background: the pill just says "Finding room", nothing pops up.
+        val finding = locating && room.active && !room.mapLocked
+        val key = hand.toLong() or (windows.size.toLong() shl 3) or (thermal.batteryPercent.toLong() shl 9) or
+            (thermal.batteryTemp.toInt().toLong() shl 23) or (if (prefs.hands || room.active) 1L shl 40 else 0L) or
+            (if (finding) 1L shl 41 else 0L)
+        if (key == statusKey && statusClock == statusShownClock) return
+        statusKey = key
+        statusShownClock = statusClock
+        val handText = when {
+            finding -> "   ·   Finding room"
+            hand == 1 -> "   ·   Finding position"
+            hand == 2 -> "   ·   Hand visible"
+            hand == 3 -> "   ·   Looking for hand"
+            else -> ""
+        }
+        val value = statusClock + "   ·   " + thermal.batteryPercent + "%   ·   " + thermal.batteryTemp.toInt() + "°C" + handText
+        val hasWindows = windows.isNotEmpty()
         status.rebuild {
-            val hasWindows = windows.isNotEmpty()
             status.add(Element(0f, if (hasWindows) 0.06f else 0f, if (prefs.hands || room.active) 1.15f else 0.74f, 0.09f, Shaders.GLASS).apply { radius = 0.045f; color = floatArrayOf(0f, 0f, 0f, 0f); blocks = false })
-            label(status, value.removeSuffix("|w"), 0f, if (hasWindows) 0.06f else 0f, 0.042f, 600).z = 0.005f
+            label(status, value, 0f, if (hasWindows) 0.06f else 0f, 0.042f, 600).z = 0.005f
             if (hasWindows) {
                 status.add(Element(-0.15f, -0.055f, 0.52f, 0.095f, Shaders.GLASS).apply {
                     radius = 0.0475f
@@ -553,10 +658,10 @@ class Scene(
 
     private fun open(app: AppEntry) {
         windows.filterIsInstance<AppWindow>().firstOrNull { it.app === app }?.let {
+            // Already open (and placed): bring it to the front, but leave it exactly where it is.
             windows.remove(it)
             windows.add(it)
-            it.movedByUser = false
-            arrange()
+            focused = it
             setHome(false)
             return
         }
@@ -582,24 +687,35 @@ class Scene(
         host.openWindow(window)
     }
 
-    /** Opens the app that was selected while waiting for the connection. */
+    /** Opens what was waiting for the connection: saved windows first, then the app the user picked. */
     fun onShellReady() {
-        val app = waiting ?: return
+        val app = waiting
+        val openNow = app != null && homeVisible
         waiting = null
-        if (homeVisible) open(app)
+        // Saved windows that were only waiting for Shizuku reopen by themselves.
+        restoreWindows()
+        if (app != null && openNow) open(app)
     }
 
-    /** The newest goes in the middle, the others on either side; windows moved by the user are left alone. */
+    /**
+     * Places only windows that have never been placed yet (a new window goes in the middle, or the nearest
+     * free direction when other windows are in the way). A window that is already in the room is pinned and
+     * is never moved by this, so looking around, moving around, recentering or closing another window cannot
+     * shift it. Only Gather (and NEAR/FAR, cinema) move placed windows.
+     */
     private fun arrange() {
-        val center = home.yaw
+        // With room tracking a new window opens in front of where the user is looking now (the app library may be
+        // floating off to the side); without tracking it opens centred on the home view.
+        val center = if (room.active) deg(atan2(headNow[8], headNow[10])) else home.yaw
         fun yawOf(w: Window3D) = deg(atan2(-(w.panel.targetPos[0] - eye[0]), -(w.panel.targetPos[2] - eye[2])))
-        val taken = windows.filter { it.movedByUser }.map(::yawOf).toMutableList()
+        val taken = windows.filter { it.pinned }.map(::yawOf).toMutableList()
         for (w in windows.asReversed()) {
-            if (w.movedByUser) continue
-            // Don't open on top of a manually placed window; use the nearest free direction.
+            if (w.pinned) continue
+            // Don't open on top of an already placed window; use the nearest free direction.
             val yaw = center + (floatArrayOf(0f, 45f, -45f, 90f, -90f).firstOrNull { o -> taken.none { abs(angle(it - center - o)) < 38f } } ?: 0f)
             taken += yaw
             place(w, yaw, 0f, 2f)
+            w.pinned = true
         }
         focused = windows.lastOrNull()
     }
@@ -642,27 +758,303 @@ class Scene(
         })
     }
 
-    /** Places the window at the given distance along the gaze; snaps it to a scanned wall if one is in the way. */
-    private fun place(win: Window3D, yaw: Float, pitch: Float, distance: Float) {
+    /**
+     * Places the window at the given distance along the gaze, snapping it to a scanned surface when there is
+     * one at that spot (the way visionOS 26 does): against a wall the window stands upright with its back a
+     * few centimetres in front of the wall and parallel to it; on a floor, table or desk top it stands upright
+     * with its bottom edge resting on the surface, facing the viewer. Ceilings are never used. With [snap]
+     * false (cinema mode) the window simply floats at the requested place. The anchored surface is remembered
+     * on the window, so dragging slides it along that surface and pushing scales it there.
+     */
+    private fun place(win: Window3D, yaw: Float, pitch: Float, distance: Float, snap: Boolean = true) {
         val p = win.panel
-        val dir = FloatArray(3)
+        val dir = placeDir
         Panel.direction(yaw, pitch, dir)
-        var d = distance.coerceIn(0.6f, Room.MAX_DISTANCE)
+        val d = distance.coerceIn(0.6f, Room.MAX_DISTANCE)
+        var tx = eye[0] + dir[0] * d
+        var ty = eye[1] + dir[1] * d
+        var tz = eye[2] + dir[2] * d
         p.targetYaw = yaw
         p.targetPitch = pitch
-        val wall = if (room.active) room.hit(eye, dir) else null
-        if (wall != null && d > wall.distance - 0.35f) {
-            d = (wall.distance - 0.05f).coerceAtLeast(0.5f)
-            if (wall.vertical) {
-                // Like a picture on the wall: parallel to the surface.
-                p.targetYaw = deg(atan2(wall.normal[0], wall.normal[2]))
+        win.anchor = Window3D.ANCHOR_NONE
+        val hit = if (snap && room.active) room.hit(eye, dir) else null
+        // Snap when the requested place is at or behind the surface, with half a meter of slack, so aiming
+        // at a table or a wall puts the window there instead of leaving it hanging in front of it.
+        if (hit != null && d > hit.distance - SNAP_REACH) {
+            val n = hit.normal
+            val hx = eye[0] + dir[0] * hit.distance
+            val hy = eye[1] + dir[1] * hit.distance
+            val hz = eye[2] + dir[2] * hit.distance
+            if (hit.vertical) {
+                // Back against the wall: upright, parallel to it, a few centimetres in front.
+                p.targetYaw = deg(atan2(n[0], n[2]))
                 p.targetPitch = 0f
+                tx = hx + n[0] * WALL_GAP
+                ty = hy
+                tz = hz + n[2] * WALL_GAP
+                win.anchor = Window3D.ANCHOR_WALL
+                win.anchorPoint[0] = hx; win.anchorPoint[1] = hy; win.anchorPoint[2] = hz
+                win.anchorNormal[0] = n[0]; win.anchorNormal[1] = n[1]; win.anchorNormal[2] = n[2]
+            } else if (n[1] > 0.7f) {
+                // Floor, table or desk top: standing on it, facing the viewer, bottom edge on the surface.
+                p.targetYaw = deg(atan2(eye[0] - hx, eye[2] - hz))
+                p.targetPitch = 0f
+                tx = hx
+                tz = hz
+                win.anchor = Window3D.ANCHOR_TOP
+                win.anchorPoint[0] = hx; win.anchorPoint[1] = hy; win.anchorPoint[2] = hz
             }
         }
-        for (i in 0..2) p.targetPos[i] = eye[i] + dir[i] * d
-        win.distance = d
-        // A distant window grows like a giant screen, so text stays readable.
-        p.targetScale = (d / 2f).pow(0.85f)
+        if (win.anchor == Window3D.ANCHOR_TOP) {
+            // The scale depends on how far the standing window's center is; a few passes settle it.
+            var scale = 1f
+            var cy = ty
+            for (i in 0 until 3) {
+                cy = win.anchorY + win.height * 0.5f * scale + SNAP_GAP
+                val dist = hypot(hypot(tx - eye[0], cy - eye[1]), tz - eye[2]).coerceAtLeast(0.5f)
+                scale = (dist / 2f).pow(0.85f)
+            }
+            ty = cy
+            p.targetScale = scale
+        } else {
+            // A distant window grows like a giant screen, so text stays readable.
+            val dist = hypot(hypot(tx - eye[0], ty - eye[1]), tz - eye[2]).coerceAtLeast(0.5f)
+            p.targetScale = (dist / 2f).pow(0.85f)
+        }
+        p.targetPos[0] = tx
+        p.targetPos[1] = ty
+        p.targetPos[2] = tz
+        win.anchorScale = p.targetScale
+        win.distance = hypot(hypot(tx - eye[0], ty - eye[1]), tz - eye[2]).coerceAtLeast(0.5f)
+        markLayout()
+    }
+
+    /**
+     * Re-detects which surface a window stands on (after it was restored from the saved layout or came back
+     * from cinema mode), so it keeps standing there fixed when it is dragged or pushed.
+     */
+    private fun reanchor(win: Window3D) {
+        win.anchor = Window3D.ANCHOR_NONE
+        if (!room.active) return
+        val p = win.panel
+        val x = p.targetPos[0]; val y = p.targetPos[1]; val z = p.targetPos[2]
+        val scale = p.targetScale
+        if (abs(p.targetPitch) >= 8f) return
+        val faceX = sin(rad(p.targetYaw)); val faceZ = cos(rad(p.targetYaw))
+        // 1. Back against a wall.
+        if (room.wallBehind(x, y, z, faceX, faceZ, WALL_GAP + 0.07f, anchorTmp)) {
+            win.anchor = Window3D.ANCHOR_WALL
+            anchorTmp.copyInto(win.anchorPoint)
+            win.anchorNormal[0] = faceX; win.anchorNormal[1] = 0f; win.anchorNormal[2] = faceZ
+            win.anchorScale = scale
+            return
+        }
+        // 2. Standing on a floor, table or desk top: the bottom edge is just above an up-facing surface.
+        val bottom = y - win.height * 0.5f * scale
+        val top = room.topUnder(x, z, bottom + 0.06f)
+        if (!top.isNaN() && abs(bottom - (top + SNAP_GAP)) < 0.05f) {
+            win.anchor = Window3D.ANCHOR_TOP
+            win.anchorPoint[0] = x; win.anchorPoint[1] = top; win.anchorPoint[2] = z
+            win.anchorScale = scale
+        }
+    }
+
+    /**
+     * Slides a window that stands on a surface along that surface while it is dragged: on a table it moves
+     * across the top, against a wall it moves along the wall. Returns false when the pointer leaves the
+     * surface, so the caller falls back to normal placement (the window then floats or snaps elsewhere).
+     */
+    private fun slideAnchored(w: Window3D, factor: Float): Boolean {
+        val ap = w.anchorPoint
+        if (w.anchor == Window3D.ANCHOR_TOP) {
+            // The pointer ray meets the table top plane y = anchorY.
+            if (ray[1] > -0.07f) return true // pointing at the horizon or up: keep the window where it is
+            val t = (ap[1] - eye[1]) / ray[1]
+            if (t <= 0.2f) return true
+            val x = eye[0] + ray[0] * t
+            val z = eye[2] + ray[2] * t
+            if (hypot(x - eye[0], z - eye[2]) > 4.5f) return true
+            // Only while that spot is still on a surface at the same height (not past the table edge).
+            val top = room.topUnder(x, z, ap[1] + 0.25f)
+            if (top.isNaN() || abs(top - ap[1]) > 0.07f) return false
+            moveOnTop(w, x, z, ap[1], factor)
+            return true
+        }
+        // Wall: the pointer ray meets the wall plane (normal = the face normal of the window).
+        val n = w.anchorNormal
+        val denom = ray[0] * n[0] + ray[1] * n[1] + ray[2] * n[2]
+        if (denom > -1e-3f) return true
+        val t = ((ap[0] - eye[0]) * n[0] + (ap[1] - eye[1]) * n[1] + (ap[2] - eye[2]) * n[2]) / denom
+        if (t <= 0.2f) return true
+        val x = eye[0] + ray[0] * t
+        val y = eye[1] + ray[1] * t
+        val z = eye[2] + ray[2] * t
+        // The spot has to stay on the same wall.
+        if (!room.wallBehind(x, y, z, n[0], n[2], 0.06f, anchorTmp)) return false
+        val p = w.panel
+        p.targetYaw = deg(atan2(n[0], n[2]))
+        p.targetPitch = 0f
+        p.targetPos[0] = x + n[0] * WALL_GAP
+        p.targetPos[1] = y
+        p.targetPos[2] = z + n[2] * WALL_GAP
+        anchorTmp.copyInto(ap)
+        val s = (w.anchorScale * factor).coerceIn(0.45f, 2.6f)
+        p.targetScale = s
+        w.distance = hypot(hypot(p.targetPos[0] - eye[0], p.targetPos[1] - eye[1]), p.targetPos[2] - eye[2]).coerceAtLeast(0.5f)
+        markLayout()
+        return true
+    }
+
+    /** Puts a standing window on the surface point (x, anchorY, z), facing the viewer and sized for its distance. */
+    private fun moveOnTop(w: Window3D, x: Float, z: Float, surfaceY: Float, factor: Float) {
+        val p = w.panel
+        p.targetYaw = deg(atan2(eye[0] - x, eye[2] - z))
+        p.targetPitch = 0f
+        // Pushing or pulling while dragging makes it bigger or smaller; otherwise it keeps its scale at the anchor.
+        val s = (w.anchorScale * factor).coerceIn(0.45f, 2.6f)
+        p.targetScale = s
+        p.targetPos[0] = x
+        p.targetPos[2] = z
+        p.targetPos[1] = surfaceY + w.height * 0.5f * s + SNAP_GAP
+        w.anchorPoint[0] = x; w.anchorPoint[1] = surfaceY; w.anchorPoint[2] = z
+        w.distance = hypot(hypot(p.targetPos[0] - eye[0], p.targetPos[1] - eye[1]), p.targetPos[2] - eye[2]).coerceAtLeast(0.5f)
+        markLayout()
+    }
+
+    // ---------------------------------------------------------------- persistent window layout
+
+    /** Drops the saved placements of the previous room (a new scan replaces its frame). */
+    private fun forgetSavedLayout() {
+        savedLayout = emptyList()
+        restorePending.clear()
+        restoreStarted = false
+        layoutApplied = true
+    }
+
+    /** Remembers that window placements changed; saved a moment after the user stops moving things. */
+    private fun markLayout() {
+        layoutDirtyAt = SystemClock.uptimeMillis()
+    }
+
+    private fun saveLayoutNow() {
+        layoutDirtyAt = 0L
+        val text = layoutText() ?: return
+        host.saveLayout(text)
+    }
+
+    /** Where every open window stands, in the saved room's frame; null while that frame isn't known. */
+    private fun layoutText(): String? {
+        if (!room.worldLocked) return null
+        val list = ArrayList<PlacedWindow>(windows.size)
+        val pos = FloatArray(3)
+        for (w in windows) {
+            if (w.closed) continue
+            val p = w.panel
+            var x = p.targetPos[0]; var y = p.targetPos[1]; var z = p.targetPos[2]
+            var yaw = p.targetYaw; var pitch = p.targetPitch
+            var scale = p.targetScale; var dist = w.distance
+            if (cinema === w) {
+                // A cinema window is stored at the place it returns to.
+                x = cinemaBack[0]; y = cinemaBack[1]; z = cinemaBack[2]; yaw = cinemaBack[3]; pitch = cinemaBack[4]
+                scale = cinemaBack[5]; dist = cinemaBack[6]
+            }
+            room.sceneToRoom(x, y, z, pos)
+            val kind = if (w is PcWindow) PlacedWindow.PC else PlacedWindow.APP
+            list += PlacedWindow(kind, (w as? AppWindow)?.app?.component ?: "", pos[0], pos[1], pos[2], room.sceneYawToRoom(yaw), pitch, scale, dist, w.size, w.pixelW, w.pixelH)
+        }
+        return SpatialStore.formatLayout(list)
+    }
+
+    /** Puts a window where an earlier session left it: room frame -> scene of this session, then settles it there. */
+    private fun applyPlacement(win: Window3D, e: PlacedWindow) {
+        val p = win.panel
+        room.roomToScene(e.x, e.y, e.z, p.targetPos)
+        p.targetYaw = room.roomYawToScene(e.yaw)
+        p.targetPitch = e.pitch
+        p.targetScale = e.scale
+        win.distance = e.distance
+        win.size = e.size
+        // A restored window stays exactly where it was: the automatic row never moves it again.
+        win.pinned = true
+        p.settle()
+        // Remember the table or wall it stands on, so it does not drift when it is dragged or pushed.
+        reanchor(win)
+    }
+
+    /**
+     * Reopens the windows of the last session at their saved place in the room. Only runs after the saved room
+     * has been locked into the live ARCore world (real 6DoF tracking, nothing simulated). Called again when the
+     * app list or the Shizuku connection arrives: placements that could not be restored yet stay in
+     * [restorePending] instead of being dropped, so a slow Shizuku start no longer loses the saved app windows.
+     */
+    private fun restoreWindows() {
+        if (layoutApplied || savedLayout.isEmpty() || !room.worldLocked) return
+        // App windows need the app list (loaded in the background); wait for it rather than dropping them.
+        if (savedLayout.any { it.kind == PlacedWindow.APP } && apps.isEmpty()) return
+        if (!restoreStarted) {
+            restoreStarted = true
+            restorePending.clear()
+            restorePending.addAll(savedLayout)
+        }
+        var restored = 0
+        var waitingShell = 0
+        var i = 0
+        while (i < restorePending.size && windows.size < MAX_WINDOWS) {
+            val e = restorePending[i]
+            if (e.kind == PlacedWindow.PC) {
+                if (pcHost.isEmpty()) { restorePending.removeAt(i); continue }
+                val existing = pcWindow?.takeIf { !it.closed }
+                val win = existing ?: createPcWindow() ?: run { i++; continue }
+                if (existing != null) {
+                    windows.remove(win)
+                    windows.add(win)
+                } else {
+                    windows.add(win)
+                    win.setActive(true)
+                    pcFailuresSeen = 0
+                }
+                applyPlacement(win, e)
+                buildWindow(win)
+                restorePending.removeAt(i)
+                restored++
+            } else {
+                val app = apps.firstOrNull { it.component == e.component }
+                if (app == null || windows.any { it is AppWindow && it.app === app && !it.closed }) {
+                    // The app was uninstalled or is open already: nothing left to restore for this entry.
+                    restorePending.removeAt(i)
+                    continue
+                }
+                if (shell.service == null) {
+                    waitingShell++
+                    i++
+                    continue
+                }
+                val win = AppWindow(app, e.pixelW >= e.pixelH, shell)
+                win.restorePixels(e.pixelW, e.pixelH)
+                windows.add(win)
+                applyPlacement(win, e)
+                buildWindow(win)
+                host.openWindow(win)
+                restorePending.removeAt(i)
+                restored++
+            }
+        }
+        if (restored > 0) {
+            focused = windows.lastOrNull()
+            setHome(false)
+        }
+        if (restorePending.isEmpty()) {
+            layoutApplied = true
+            if (restored > 0 && waitingShell > 0) toast("Windows restored. $waitingShell more need Shizuku to reopen")
+            else if (restored > 0) toast("Your windows are back where you left them")
+        } else if (waitingShell > 0) {
+            // They reopen by themselves as soon as Shizuku connects (onShellReady).
+            if (restored > 0) toast("Windows restored. $waitingShell more will reopen when Shizuku connects")
+            else if (!restoreNag) {
+                restoreNag = true
+                toast("$waitingShell saved window(s) need Shizuku. They reopen when it connects")
+            }
+        }
     }
 
     /** Cinema: the window becomes a giant screen ahead, the surroundings dim, other windows hide. */
@@ -676,16 +1068,18 @@ class Scene(
         val p = win.panel
         cinemaBack = floatArrayOf(
             p.targetPos[0], p.targetPos[1], p.targetPos[2], p.targetYaw, p.targetPitch, p.targetScale, win.distance,
-            if (win.movedByUser) 1f else 0f,
+            if (win.pinned) 1f else 0f,
         )
         cinema = win
         focused = win
-        place(win, deg(atan2(headNow[8], headNow[10])), 3f, 4.5f)
+        // Cinema is a floating screen: never snapped to a wall or table.
+        place(win, deg(atan2(headNow[8], headNow[10])), 3f, 4.5f, snap = false)
         // Make it span ~70 degrees (relative to the wall distance if snapped).
         p.targetScale = (1.4f * win.distance / win.width).coerceIn(1f, 9f)
         environment.dim = 1f
         buildWindow(win)
         toast("Cinema mode. Press the screen button to exit")
+        // Not marked as a layout change: the window is stored at the place it returns to (cinemaBack).
     }
 
     private fun exitCinema(restore: Boolean) {
@@ -700,7 +1094,9 @@ class Scene(
         p.targetPitch = s[4]
         p.targetScale = s[5]
         win.distance = s[6]
-        win.movedByUser = s[7] > 0f
+        win.pinned = s[7] > 0f
+        // Back on its wall or table if it stood on one before cinema mode.
+        reanchor(win)
         buildWindow(win)
     }
 
@@ -709,10 +1105,11 @@ class Scene(
         exitCinema(false)
         if (windows.isEmpty()) return
         val yaw = deg(atan2(headNow[8], headNow[10]))
-        for (p in listOf(home, status)) { p.yaw = yaw; p.targetYaw = yaw }
-        tabs.yaw = yaw + 29f; tabs.targetYaw = tabs.yaw
-        windows.forEach { it.movedByUser = false }
+        placeHomeUi(yaw, !home.visible)
+        kb.face(yaw)
+        windows.forEach { it.pinned = false }
         arrange()
+        markLayout()
         setHome(false)
         toast("Windows gathered in front of you")
     }
@@ -733,16 +1130,11 @@ class Scene(
     }
 
     private fun buildWrist(): Unit = wrist.rebuild {
-        val real = prefs.environment == Environment.CAMERA
         val items = buildList {
             add(Triple(Glyph.APPS, "Home") { if (windows.isNotEmpty()) setHome(!homeVisible) })
+            add(Triple(Glyph.KEYBOARD, if (kb.visible) "Hide keys" else "Keyboard") { toggleKeyboard() })
             add(Triple(Glyph.ARRANGE, "Gather") { gather() })
             add(Triple(Glyph.RECENTER, "Recenter") { host.recenter() })
-            if (real) add(Triple(Glyph.IMMERSE, "Immersion $immersion%") {
-                setImmersion(if (immersion >= 100) 0 else if (immersion >= 50) 100 else 50)
-                toast(if (immersion == 0) "Real world" else "Immersion $immersion%")
-                if (tab == Tab.ENVIRONMENTS) buildHome()
-            })
         }
         val step = 0.2f
         val w = items.size * step + 0.06f
@@ -759,10 +1151,24 @@ class Scene(
 
     private fun push(win: Window3D, factor: Float) {
         val p = win.panel
+        win.pinned = true
+        if (win.anchor != Window3D.ANCHOR_NONE) {
+            // Nearer and farther make a window that stands on a table or against a wall bigger or smaller
+            // right there; it never leaves the surface it is fixed to.
+            val s = (win.anchorScale * factor).coerceIn(0.45f, 2.6f)
+            p.targetScale = s
+            if (win.anchor == Window3D.ANCHOR_TOP) {
+                // Keep the bottom edge resting on the surface while the window grows or shrinks around it.
+                p.targetPos[1] = win.anchorY + win.height * 0.5f * s + SNAP_GAP
+            }
+            win.distance = hypot(hypot(p.targetPos[0] - eye[0], p.targetPos[1] - eye[1]), p.targetPos[2] - eye[2]).coerceAtLeast(0.5f)
+            markLayout()
+            showDistance(win)
+            return
+        }
         val to = FloatArray(3) { p.targetPos[it] - eye[it] }
         val d = hypot(hypot(to[0], to[1]), to[2]).coerceAtLeast(0.1f)
-        win.movedByUser = true
-        place(win, deg(atan2(-to[0], -to[2])), deg(asin(to[1] / d)), d * factor)
+        place(win, p.targetYaw, p.targetPitch, d * factor)
         showDistance(win)
     }
 
@@ -775,118 +1181,222 @@ class Scene(
     // ---------------------------------------------------------------- room scanning
 
     fun startScan() {
+        // A rescan replaces the room frame the old window layout was stored in.
+        val rescanning = room.worldLocked
         scanning = true
         locating = false
+        locateStopped = false
         room.beginScan()
-        scanShown = -1
+        if (rescanning) {
+            forgetSavedLayout()
+            layoutDirtyAt = 0L
+            host.saveLayout(null)
+        }
+        scanKey = ""
+        scanConfirm = false
         environment.select(Environment.CAMERA)
         scan.yaw = rayYaw()
         scan.targetYaw = scan.yaw
+        scan.targetPitch = (rayPitch() - 5f).coerceIn(-45f, 40f)
     }
 
     /**
-     * Scan-Once & Save: instead of scanning, look for the room saved last time and place its walls onto the
-     * live ARCore world. Falls back to [startScan] if the room isn't recognised within [Room.LOCATE_TIMEOUT_MS].
+     * Looks for the room saved last time silently, in the background: no panel, no timeout, no gate. The app
+     * library stays in front of the user and the status pill shows "Finding room" until it locks. The search
+     * keeps going while the user looks around; if the saved room has no wall that could be found again, the room
+     * learned here replaces it as soon as it is solid (see [updateLocate]). A fresh install goes to [startScan].
      */
     fun startLocate() {
         if (!room.hasSavedMap) {
             startScan()
             return
         }
-        scanning = false
+        if (scanning || locating) return
         locating = true
+        locateStopped = false
         room.beginLocate()
-        scanShown = -1
-        environment.select(Environment.CAMERA)
-        scan.yaw = rayYaw()
-        scan.targetYaw = scan.yaw
-        scan.rebuild {
-            scan.add(Element(0f, 0f, 1.06f, 0.40f, Shaders.GLASS).apply { radius = 0.08f; color = floatArrayOf(0f, 0f, 0f, 0.15f) })
-            label(scan, "Finding your saved room", 0f, 0.13f, 0.056f, 700).z = 0.005f
-            label(scan, "Slowly look around at the walls and the floor", 0f, 0.06f, 0.036f, 500).z = 0.005f
-            scan.add(Element(0f, 0f, 0.8f, 0.022f, Shaders.SOLID).apply { radius = 0.011f; color = floatArrayOf(1f, 1f, 1f, 0.2f); z = 0.004f })
-            scan.add(Element(-0.2f, 0f, 0.4f, 0.022f, Shaders.SOLID).apply { radius = 0.011f; color = floatArrayOf(1f, 1f, 1f, 0.75f); z = 0.006f })
-        }
     }
 
-    private fun stopLocate(message: String) {
-        locating = false
-        room.stopLocate()
-        room.findPlanes(false)
-        environment.select(prefs.environment)
-        recentered()
-        toast(message)
-    }
-
-    /** The camera stopped (heat or error): don't get stuck on the scan or locate screen. */
+    /** The camera stopped (heat or error): don't get stuck on the scan screen and keep what was learned. */
     fun cancelScan(message: String) {
         when {
             scanning -> finishScan(message)
             locating -> stopLocate(message)
             else -> toast(message)
         }
+        // The camera is going away: write the learned room model now while it can still be read here.
+        if (room.worldLocked) saveLearnedNow()
+    }
+
+    /** Stops the silent search without starting a scan. The saved room is kept as it is. */
+    private fun stopLocate(message: String) {
+        locating = false
+        room.stopLocate()
+        // Plane finding follows syncPlaneFinding() in update() from now on.
+        toast(message)
+    }
+
+    /**
+     * The camera came back after a heat pause: if the saved room is still not locked and the user didn't stop the
+     * search on purpose, keep looking silently in the background.
+     */
+    fun resumeFind() {
+        if (!room.hasSavedMap || room.worldLocked || scanning || locating || locateStopped) return
+        startLocate()
     }
 
     private fun finishScan(message: String) {
         scanning = false
         locating = false
-        room.findPlanes(false)
-        // Scan-Once & Save: walls found in this scan are kept for the next sessions.
+        // Scan-Once & Save: surfaces, their types and the 3D points found in this scan are kept for next sessions.
         val text = room.saveMap()
-        if (text != null) host.saveRoom(text)
+        if (text != null) {
+            host.saveRoom(text)
+            // A new room frame makes the old window layout meaningless; the windows open now are stored again
+            // in the new frame as soon as they move or VR is left.
+            forgetSavedLayout()
+            host.saveLayout(null)
+            layoutDirtyAt = SystemClock.uptimeMillis()
+        }
         environment.select(prefs.environment)
         recentered()
         toast(message)
     }
 
-    private fun updateLocate() {
-        // The text follows the gaze with a slight lag, like the scan screen.
+    /** One line about what the scan has found so far. */
+    private fun scanFound(): String {
+        val walls = room.wallAreas
+        val parts = ArrayList<String>()
+        parts += "$walls " + (if (walls == 1) "wall area" else "wall areas")
+        if (room.hasFloor) parts += "floor"
+        if (room.hasRaised) parts += "table tops"
+        if (room.hasCeiling) parts += "ceiling"
+        parts += String.format(Locale.US, "%,d", room.pointCount) + " points"
+        return "Found: " + parts.joinToString(" · ")
+    }
+
+    /**
+     * The scan and locate panels follow the gaze with a slight lag: heading and tilt move only when the head turns
+     * well away, so the text holds still while its button is aimed at, and the panel stays in view in a headset.
+     */
+    private fun followScanGaze() {
         val headYaw = deg(atan2(headNow[8], headNow[10]))
         if (abs(angle(headYaw - scan.targetYaw)) > 22f) scan.targetYaw = headYaw
-        if (room.mapLocked) {
+        val headPitch = deg(asin((-headNow[9]).coerceIn(-1f, 1f)))
+        // The panel sits a little below the line of sight.
+        val want = (headPitch - 5f).coerceIn(-45f, 40f)
+        if (abs(want - scan.targetPitch) > 14f) scan.targetPitch = want
+    }
+
+    /**
+     * Called every frame while the silent search runs. There is no timer and no panel, nothing to dismiss. Three
+     * things can end the search: the saved room locks (windows reopen where they were), the learned room replaces
+     * an unusable saved map (no wall to match), or the user stops it (Back, heat pause, or a new scan).
+     */
+    private fun updateLocate() {
+        if (room.adopted) {
+            // The saved room had no wall that could ever be found again; the room learned here is solid now, so it
+            // becomes the room. It takes this session's frame: windows open right now stay where they are and the
+            // old window layout (which belongs to the unusable room) is dropped.
+            room.clearAdopted()
             locating = false
-            environment.select(prefs.environment)
+            saveLearnedNow()
+            forgetSavedLayout()
+            layoutDirtyAt = 0L
+            host.saveLayout(null)
             recentered()
-            toast("Saved room ready. Grab a window by its bar to push it away")
-        } else if (room.locateExpired) {
-            // No toast here: the scan panel appears right away in the same spot and explains itself.
+            toast("Room learned and saved. Look around to make it even better")
+        } else if (room.mapLocked) {
             locating = false
-            startScan()
+            // World-locked windows: reopen what was left open, at the saved place in this room.
+            restoreWindows()
+            if (windows.isEmpty()) toast("Room found. Grab a window by its bar to push it away")
+        }
+        // Otherwise the search simply continues quietly in the background; Room logs why it is not locked yet.
+    }
+
+    /**
+     * Writes the learned room model (surfaces and points grown in this session) to storage when it changed. The
+     * text is a few kilobytes and the host writes it on its I/O thread. The map keeps the same room frame, so
+     * window placements stored for it stay valid.
+     */
+    private fun saveLearnedNow() {
+        if (!room.worldLocked || !room.learnedDirty) return
+        val text = room.learnMapText() ?: return
+        learnSavedAt = SystemClock.uptimeMillis()
+        host.saveRoom(text)
+        room.learnedSaved()
+    }
+
+    /**
+     * Plane finding is ARCore's most CPU-hungry task, so it runs only when needed: while a scan runs, while the
+     * saved room is looked for (or a room is learned for the first time), and once the room is known only while
+     * the phone is still cool, so the room map keeps growing quietly. 3D points are collected regardless.
+     */
+    private fun syncPlaneFinding() {
+        val want = scanning || locating || (room.worldLocked && thermal.level == ThermalGuard.Level.COOL)
+        if (want != planesWanted) {
+            planesWanted = want
+            room.findPlanes(want)
         }
     }
 
+    private val scanDoneMessage get() = if (room.walls.isEmpty()) "No surfaces found. You can rescan from Settings" else "Room saved. Grab a window by its bar to push it away"
+
     private fun updateScan() {
-        // The text follows the gaze with a slight lag and holds still for small movements so its button can be aimed at.
-        val headYaw = deg(atan2(headNow[8], headNow[10]))
-        if (abs(angle(headYaw - scan.targetYaw)) > 22f) scan.targetYaw = headYaw
+        followScanGaze()
         val value = (room.progress * 100).toInt()
-        val shown = if (room.tracked) value else -2
-        if (shown != scanShown) {
-            scanShown = shown
+        if (value >= 100) { finishScan(scanDoneMessage); return }
+        // The caption is recomputed at most about eight times a second: building it needs several strings, and
+        // it does not need to change on every frame.
+        val now = SystemClock.uptimeMillis()
+        if (now - scanShownAt < 120L) return
+        scanShownAt = now
+        val hint = room.hint()
+        val missing = room.missing()
+        val found = scanFound()
+        // A thin room (no floor or fewer than two wall areas) cannot be found again reliably, so it may be
+        // saved only on purpose: the button turns into "Save anyway" and asks for one more tap.
+        val solid = room.scanSolid
+        val enough = value >= 70 || (solid && value >= 50)
+        val warn = enough && !solid
+        val key = "$value|$hint|$missing|$found|$enough|$warn|$scanConfirm"
+        if (key != scanKey) {
+            scanKey = key
             scan.rebuild {
-                scan.add(Element(0f, 0f, 1.06f, 0.40f, Shaders.GLASS).apply { radius = 0.08f; color = floatArrayOf(0f, 0f, 0f, 0.15f) })
-                label(scan, "Scan your room", 0f, 0.13f, 0.056f, 700).z = 0.005f
-                label(
-                    scan, if (room.tracked) "Slowly look around, at the walls and the floor" else "Move a little side to side, finding position",
-                    0f, 0.06f, 0.036f, 500,
-                ).z = 0.005f
-                scan.add(Element(0f, 0f, 0.8f, 0.022f, Shaders.SOLID).apply { radius = 0.011f; color = floatArrayOf(1f, 1f, 1f, 0.2f); z = 0.004f })
-                val w = 0.8f * (value / 100f).coerceAtLeast(0.03f)
-                scan.add(Element(-0.4f + w / 2, 0f, w, 0.022f, Shaders.SOLID).apply { radius = 0.011f; z = 0.006f })
-                scan.add(Element(0f, -0.11f, 0.34f, 0.095f, Shaders.SOLID).apply {
-                    radius = 0.0475f
-                    color = floatArrayOf(1f, 1f, 1f, 0.22f)
-                    onClick = { finishScan(if (room.walls.isEmpty()) "No surfaces found. You can rescan from Settings" else "Room saved. Grab a window by its bar to push it away") }
+                scan.add(Element(0f, 0f, 1.26f, 0.62f, Shaders.GLASS).apply { radius = 0.08f; color = floatArrayOf(0f, 0f, 0f, 0.15f) })
+                label(scan, if (room.tracked) "Scan your room  ·  $value%" else "Scan your room", 0f, 0.225f, 0.05f, 700).z = 0.005f
+                label(scan, hint, 0f, 0.145f, 0.036f, 500, 33f).z = 0.005f
+                scan.add(Element(0f, 0.085f, 1.08f, 0.024f, Shaders.SOLID).apply { radius = 0.012f; color = floatArrayOf(1f, 1f, 1f, 0.2f); z = 0.004f })
+                val w = 1.08f * (value / 100f).coerceAtLeast(0.03f)
+                scan.add(Element(-0.54f + w / 2, 0.085f, w, 0.024f, Shaders.SOLID).apply { radius = 0.012f; z = 0.006f })
+                label(scan, found, 0f, 0.03f, 0.026f, 500, 46f, alpha = 0.85f).z = 0.005f
+                val note = when {
+                    warn && !scanConfirm -> "Still thin: scan the floor and walls so windows stay put"
+                    warn -> "Room is still thin. Tap Save anyway again to keep it"
+                    missing.isEmpty() -> "All main areas found"
+                    else -> "Still missing: $missing"
+                }
+                label(scan, note, 0f, -0.02f, 0.026f, 500, 46f, alpha = 0.85f).z = 0.005f
+                scan.add(Element(0f, -0.14f, 0.42f, 0.10f, Shaders.SOLID).apply {
+                    radius = 0.05f
+                    color = floatArrayOf(1f, 1f, 1f, if (enough) 0.9f else 0.22f)
+                    onClick = {
+                        if (warn && !scanConfirm) {
+                            scanConfirm = true
+                            scanKey = ""
+                        } else finishScan(scanDoneMessage)
+                    }
                 })
-                label(scan, if (value >= 35) "Enough" else "Skip", 0f, -0.11f, 0.042f, 600).z = 0.008f
+                label(scan, if (!enough) "Skip for now" else if (warn) "Save anyway" else "Finish scan", 0f, -0.14f, 0.04f, 600, 22f).z = 0.008f
             }
         }
-        if (value >= 100) finishScan("Room saved. Grab a window by its bar to push it away")
     }
 
     private fun resize(win: Window3D, delta: Float) {
         win.size = (win.size + delta).coerceIn(0.5f, 2.5f)
         buildWindow(win)
+        markLayout()
     }
 
     fun close(win: Window3D) {
@@ -896,8 +1406,12 @@ class Scene(
         hit = null
         win.closed = true
         if (win is AppWindow) host.closeWindow(win)
-        win.releaseTexture()
+        // The window texture stays alive for the short zoom-out/fade (see [closing]); [update] releases it when
+        // the animation has finished.
+        win.panel.visible = false
+        closing.add(win)
         if (win is PcWindow) pcWindow = null
+        markLayout()
         arrange()
         if (windows.isEmpty()) setHome(true)
         else if (homeVisible && tab == Tab.PC) buildHome()
@@ -922,21 +1436,61 @@ class Scene(
         homeVisible = visible || windows.isEmpty()
         if (homeVisible) {
             exitCinema(true)
-            // The home view opens in the current gaze direction.
-            val yaw = rayYaw()
-            if (abs(angle(yaw - home.yaw)) > 25f) {
-                home.yaw = yaw; home.targetYaw = yaw
-                tabs.yaw = yaw + 29f; tabs.targetYaw = tabs.yaw
-                status.yaw = yaw; status.targetYaw = yaw
+            // The keyboard types into an app window; it closes together with the home view.
+            if (kb.visible) { kb.close(); buildTabs() }
+            // Without room tracking the home view follows the head and turns to the gaze when it is opened from
+            // the side. With room tracking it floats in the room instead: update() places it when it appears.
+            if (!room.active) {
+                val yaw = rayYaw()
+                if (abs(angle(yaw - home.yaw)) > 25f) {
+                    home.yaw = yaw; home.targetYaw = yaw
+                    tabs.yaw = yaw + 29f; tabs.targetYaw = tabs.yaw
+                    status.yaw = yaw; status.targetYaw = yaw
+                }
             }
             if (tab != Tab.APPS) show(Tab.APPS)
         }
     }
 
-    /** Physical back key: back inside an app, exit on the home view (and with the PC screen focused). */
+    /**
+     * Places the app library (home view), the tab bar and the status pill together. With room tracking they are
+     * world-floating panels [HOME_DIST] away in the direction [yaw] from the eyes: [snap] puts them there at once
+     * (when they open), otherwise they glide to the new place (Recenter, Gather). Without room tracking there is no
+     * room position to float in, so they simply turn to face [yaw] and follow the head as before.
+     */
+    private fun placeHomeUi(yaw: Float, snap: Boolean) {
+        home.targetYaw = yaw; home.targetPitch = 0f; home.targetScale = 1f
+        tabs.targetYaw = yaw + 29f; tabs.targetPitch = 0f; tabs.targetScale = 1f
+        status.targetYaw = yaw; status.targetPitch = STATUS_PITCH; status.targetScale = 1f
+        if (room.active) {
+            Panel.direction(yaw, 0f, homeDir)
+            for (i in 0..2) home.targetPos[i] = eye[i] + homeDir[i] * HOME_DIST
+            Panel.direction(yaw + 29f, 0f, homeDir)
+            for (i in 0..2) tabs.targetPos[i] = eye[i] + homeDir[i] * HOME_DIST
+            Panel.direction(yaw, STATUS_PITCH, homeDir)
+            for (i in 0..2) status.targetPos[i] = eye[i] + homeDir[i] * HOME_DIST
+            if (snap) for (p in homeUi) p.settle()
+        } else {
+            home.yaw = yaw; home.targetYaw = yaw
+            tabs.yaw = yaw + 29f; tabs.targetYaw = tabs.yaw
+            status.yaw = yaw; status.targetYaw = yaw
+        }
+    }
+
+    /** Physical back key: hides the keyboard first, then back inside an app, exit on the home view. */
     fun onBack() {
         if (scanning) return finishScan("Scan skipped")
-        if (locating) return stopLocate("Saved room search stopped. Rescan from Settings if needed")
+        // The keyboard has no close button (like the reference): Back hides it first, before the app sees it.
+        if (kb.visible) {
+            kb.close()
+            buildTabs()
+            return
+        }
+        if (locating) {
+            // Stopped on purpose: a later camera resume does not start the silent search again by itself.
+            locateStopped = true
+            return stopLocate("Room search stopped. Find room in Settings starts it again")
+        }
         val win = focused as? AppWindow
         if (!homeVisible && win != null) back(win) else host.exit()
     }
@@ -954,6 +1508,21 @@ class Scene(
         return true
     }
 
+    /** Sends one key press (down and up) to the focused app window; false if no app window can take it. */
+    private fun sendKeyToApp(code: Int, meta: Int): Boolean {
+        val win = focused as? AppWindow ?: return false
+        if (homeVisible || win.closed || win.displayId < 0) return false
+        return shell.call {
+            it.key(win.displayId, KeyEvent.ACTION_DOWN, code, meta)
+            it.key(win.displayId, KeyEvent.ACTION_UP, code, meta)
+            true
+        } == true
+    }
+
+    private fun keyClick(kind: Int) {
+        if (prefs.keySound) host.keySound(kind)
+    }
+
     fun onScroll(h: Float, v: Float) {
         val target = hit ?: return
         val win = target.element?.window
@@ -962,12 +1531,18 @@ class Scene(
     }
 
     fun recentered() {
-        // While the room is tracked the world is fixed; only the UI moves to the gaze direction.
+        // While the room is tracked the world is fixed; only the UI moves to the gaze direction. The app library
+        // floats in the room, so bringing it back means placing it in front of the gaze again: it glides there,
+        // or appears there at once when it was hidden.
         val yaw = if (room.active) deg(atan2(headNow[8], headNow[10])) else 0f
-        for (p in listOf(home, status)) { p.yaw = yaw; p.targetYaw = yaw }
-        tabs.yaw = yaw + 29f; tabs.targetYaw = tabs.yaw
-        if (!room.active) windows.forEach { it.movedByUser = false }
-        arrange()
+        placeHomeUi(yaw, !home.visible)
+        kb.face(headYaw())
+        // With room tracking the world is fixed: placed windows stay exactly where they are, so nothing here
+        // touches them. In single-screen mode there is no world frame, so recentering brings them in front.
+        if (!room.active) {
+            windows.forEach { it.pinned = false }
+            arrange()
+        }
     }
 
     // ---------------------------------------------------------------- pointer
@@ -986,22 +1561,40 @@ class Scene(
     /** Every frame after [setRay]: if a hand is visible, moves the pointer between the fingertips. */
     fun pointWithHand(head: FloatArray, dt: Float, stereo: Boolean, touching: Boolean) {
         head.copyInto(headNow)
+        if (stereo) {
+            headRay[0] = -head[8]; headRay[1] = -head[9]; headRay[2] = -head[10]
+        }
+        updateGazeTyping(stereo)
         if (!handSeen || touching) return
         pointerActive = true
+        if (gazeTyping) {
+            // Look-to-type: the pointer is the gaze ray (set from the head), the hand is ignored on the keyboard.
+            // Snapping the fingertips to the latest pose keeps the hand pointer ready for when the gaze leaves.
+            handFresh = true
+            return
+        }
         if (handFresh) {
             tipTarget.copyInto(tips)
             handFresh = false
         }
+        // With the keyboard shown the pointer follows the index fingertip, so keys can be touched directly;
+        // otherwise it sits between the thumb and index fingertips, which is where a pinch happens.
+        val finger = kb.wantsTouch && !handPressed && !headGaze && !gazeTyping
         for (i in 0 until 10 step 2) {
             val dx = tipTarget[i] - tips[i]
             val dy = tipTarget[i + 1] - tips[i + 1]
-            // Damp jitter when slow, don't lag when fast.
-            val k = 1f - exp(-dt * (9f + 130f * hypot(dx, dy)))
+            // Damp jitter when slow, don't lag when fast. Typing gets a quicker follow so keys do not lag behind.
+            val k = 1f - exp(-dt * ((if (finger) 16f else 9f) + 130f * hypot(dx, dy)))
             tips[i] += dx * k
             tips[i + 1] += dy * k
         }
-        handNow[0] = (tips[0] + tips[2]) / 2
-        handNow[1] = (tips[1] + tips[3]) / 2
+        if (finger) {
+            handNow[0] = tips[2]
+            handNow[1] = tips[3]
+        } else {
+            handNow[0] = (tips[0] + tips[2]) / 2
+            handNow[1] = (tips[1] + tips[3]) / 2
+        }
         val now = SystemClock.uptimeMillis()
         if (!handPressed) {
             if (closeness < 0.55f) {
@@ -1016,13 +1609,53 @@ class Scene(
         aimHand()
     }
 
+    /**
+     * Look-to-type, headset mode only: while the gaze ray falls on the floating keyboard (or just around it,
+     * once inside), the keyboard is being typed on. The pointer is then the gaze itself and the hand is ignored
+     * on the keyboard, so a key is hit exactly where the user looks; clicking stays on the usual select
+     * buttons (headset button, volume up, controller, or gaze-to-select when it is turned on). Leaving the
+     * keyboard (or closing it) gives the hand pointer back at once.
+     */
+    private fun updateGazeTyping(stereo: Boolean) {
+        val shown = stereo && kb.visible && kb.panel.alpha > 0.4f
+        var on = false
+        if (shown && kb.panel.intersect(eye, headRay, gazeTmp)) {
+            val m = if (gazeTyping) Keyboard.LOOK_OUT else Keyboard.LOOK_IN
+            val px = gazeTmp[0]
+            val py = gazeTmp[1]
+            val halfH = Keyboard.H * 0.5f
+            // The detached grab handle under the platter counts as part of the keyboard, so it can be reached
+            // (and dragged) with the gaze too.
+            val onGrab = py < -halfH && py >= Keyboard.GRAB_Y - Keyboard.GRAB_H * 0.5f - Keyboard.GRAB_HIT - m &&
+                abs(px - Keyboard.GRAB_X) <= Keyboard.GRAB_W * 0.5f + Keyboard.GRAB_HIT + m
+            on = (abs(px) <= Keyboard.W * 0.5f + m && abs(py) <= halfH + m) || onGrab
+        }
+        if (on != gazeTyping) {
+            gazeTyping = on
+            if (on) {
+                // Hand tracking pauses while typing by gaze: let go of a pinch in progress (like a release at the
+                // pointer) and forget the hand, so nothing stays held or lit when the hand pointer comes back.
+                if (handPressed) release()
+                handPressed = false
+                gazeStart = null
+                handSeen = false
+                closeness = 0f
+            }
+            Log.i("Loomis", if (on) "keyboard: look-to-type on (pointer follows the gaze, hand ignored)" else "keyboard: look-to-type off (hand pointer back)")
+        }
+    }
+
     private fun aimHand() {
+        if (gazeTyping) return
         if (headGaze) {
             // Gaze selection: while pressed, the hand's motion moves the pointer, not the head.
             val start = gazeStart ?: return
             val yaw = rad(start[0] - (handNow[0] - handPressAt[0]) * 65f)
             val pitch = rad((start[1] + (handNow[1] - handPressAt[1]) * 65f).coerceIn(-85f, 85f))
             ray[0] = -sin(yaw) * cos(pitch); ray[1] = sin(pitch); ray[2] = -cos(yaw) * cos(pitch)
+        } else if (kb.wantsTouch && !handPressed) {
+            // Direct touch: the ray goes straight through the index fingertip, with no pinch drift offset.
+            toWorld(handNow[0], handNow[1], ray)
         } else toWorld(handNow[0] + handShift[0], handNow[1] + handShift[1], ray)
     }
 
@@ -1080,12 +1713,23 @@ class Scene(
         gazeStart = null
     }
 
+    /** True while look-to-type has the gaze on the floating keyboard (the hand is ignored and its tracking paused). */
+    val lookTyping: Boolean get() = gazeTyping
+
     /** true if the press landed on something. */
     fun press(): Boolean {
         if (isDown) return true
         val h = pick()
+        // Keys are typed by touching them with the index fingertip; a pinch that lands on a key right after
+        // typing is almost always an accident, so it is ignored. Pills, mic, close and the grab bar still pinch.
+        // With look-to-type the click is deliberate (a button press), so nothing is blocked there.
+        if (!gazeTyping && h?.panel === kb.panel && kb.isKey(h.element) && kb.blocksPinch(SystemClock.uptimeMillis())) {
+            hit = null
+            return false
+        }
         hit = h
-        pressed = h
+        // The hit buffer is reused every frame, so the press keeps its own copy of where it went down.
+        pressed = h?.let { Hit(it.panel, it.element, it.x, it.y, it.t) }
         isDown = true
         downAt = SystemClock.uptimeMillis()
         longFired = false
@@ -1093,6 +1737,7 @@ class Scene(
         // Pressing outside the wrist menu closes it.
         if (wrist.visible && h?.panel !== wrist) wrist.visible = false
         val e = h?.element
+        if (h?.panel === kb.panel) kb.onDown(e)
         if (e?.window != null) {
             focus(e.window!!)
             e.window!!.touchDown(h.x / e.w + 0.5f, 0.5f - h.y / e.h, handPressed)
@@ -1121,6 +1766,14 @@ class Scene(
         val e = p.element
         val win = e?.window
         when {
+            p.panel === kb.panel -> if (e?.grab == true) {
+                // Move the keyboard with its grab bar: turning and tilting follow the pointer, reaching out pushes it away.
+                val reach = if (handPressed && depthAtPress > 0.05f) handDepth / depthAtPress else 1f
+                val factor = if (abs(reach - 1f) < 0.06f) 1f else (reach - if (reach > 1f) 0.06f else -0.06f).coerceIn(0.4f, 2.5f).pow(3f)
+                kb.panel.targetYaw = rayYaw() + grabYaw
+                kb.panel.targetPitch = (rayPitch() + grabPitch).coerceIn(-62f, -4f)
+                kb.panel.dist = (grabDistance * factor).coerceIn(0.6f, 1.7f)
+            }
             win != null -> if (p.panel.intersect(eye, ray, tmp)) win.touchMove(tmp[0] / e.w + 0.5f, 0.5f - tmp[1] / e.h)
             e?.corner == true -> {
                 val w = windows.firstOrNull { it.panel === p.panel } ?: return
@@ -1136,11 +1789,16 @@ class Scene(
             }
             e?.grab == true -> {
                 val w = windows.firstOrNull { it.panel === p.panel } ?: return
-                w.movedByUser = true
-                // Reaching forward pushes the window away, pulling back brings it closer.
+                w.pinned = true
+                // Reaching forward pushes the window away, pulling back brings it closer (or resizes it while
+                // it stays on its table or wall).
                 val reach = if (handPressed && depthAtPress > 0.05f) handDepth / depthAtPress else 1f
                 val factor = if (abs(reach - 1f) < 0.06f) 1f else (reach - if (reach > 1f) 0.06f else -0.06f).coerceIn(0.4f, 2.5f).pow(3f)
-                place(w, rayYaw() + grabYaw, (rayPitch() + grabPitch).coerceIn(-60f, 60f), grabDistance * factor)
+                // A window standing on a table or against a wall slides along that surface; once the pointer
+                // leaves the surface it floats freely or snaps to whatever surface it is moved onto.
+                if (w.anchor == Window3D.ANCHOR_NONE || !slideAnchored(w, factor)) {
+                    place(w, rayYaw() + grabYaw, (rayPitch() + grabPitch).coerceIn(-60f, 60f), grabDistance * factor)
+                }
                 if (room.active || factor != 1f) showDistance(w)
             }
             p.panel === home && tab == Tab.APPS -> {
@@ -1167,6 +1825,7 @@ class Scene(
         else if (e.corner) windows.firstOrNull { it.panel === p.panel }?.let { w ->
             w.preview?.let { (pw, ph) -> w.preview = null; w.resizeTo(pw, ph) }
             buildWindow(w)
+            markLayout()
         }
         else if (!longFired && !swiped) {
             // Small slips during a hand press must not cancel the click.
@@ -1175,42 +1834,117 @@ class Scene(
         }
     }
 
-    private fun panels(): List<Panel> = buildList {
-        if (wrist.alpha > 0.01f) add(wrist)
-        if (toast.alpha > 0.01f) add(toast)
-        if (status.alpha > 0.01f) add(status)
-        if (tabs.alpha > 0.01f) add(tabs)
-        if (home.alpha > 0.01f) add(home)
-        if (scan.alpha > 0.01f) add(scan)
-        // Nearer windows cover farther ones.
-        windows.sortedBy { w -> hypot(hypot(w.panel.pos[0] - eye[0], w.panel.pos[1] - eye[1]), w.panel.pos[2] - eye[2]) - if (w === focused) 0.3f else 0f }
-            .forEach { add(it.panel) }
+    private fun panels(): List<Panel> {
+        // Refilled in place every call (never kept across calls): no list is allocated per frame.
+        val list = panelList
+        list.clear()
+        if (wrist.alpha > 0.01f) list.add(wrist)
+        if (toast.alpha > 0.01f) list.add(toast)
+        if (status.alpha > 0.01f) list.add(status)
+        if (tabs.alpha > 0.01f) list.add(tabs)
+        // The keyboard floats in front of the home view and the windows (drawn on top, picked first).
+        if (kb.panel.alpha > 0.01f) list.add(kb.panel)
+        if (home.alpha > 0.01f) list.add(home)
+        if (scan.alpha > 0.01f) list.add(scan)
+        // Nearer windows cover farther ones: insertion sort in place (only a few windows exist), nearest first.
+        // Windows still playing their zoom-out (see [closing]) take part in the same depth order; they are not
+        // visible to the pointer (pick skips panels that are not visible), so they cannot be clicked.
+        val start = list.size
+        for (wi in 0 until windows.size) list.add(windows[wi].panel)
+        for (ci in 0 until closing.size) list.add(closing[ci].panel)
+        for (i in start + 1 until list.size) {
+            val panel = list[i]
+            val d = windowDepth(panel)
+            var j = i
+            while (j > start && windowDepth(list[j - 1]) > d) {
+                list[j] = list[j - 1]
+                j--
+            }
+            list[j] = panel
+        }
+        return list
+    }
+
+    /** Distance of a window panel from the eyes; the focused window is pulled slightly forward. */
+    private fun windowDepth(panel: Panel): Float {
+        val p = panel.pos
+        return hypot(hypot(p[0] - eye[0], p[1] - eye[1]), p[2] - eye[2]) - if (focused?.panel === panel) 0.3f else 0f
     }
 
     private fun pick(): Hit? {
         if (!pointerActive) return null
-        for (panel in panels()) {
+        val order = panels()
+        for (pi in 0 until order.size) {
+            val panel = order[pi]
             if (!panel.visible || panel.alpha < 0.4f || !panel.intersect(eye, ray, tmp)) continue
-            val (x, y, t) = tmp
+            val x = tmp[0]; val y = tmp[1]; val t = tmp[2]
             var blocked = false
             for (i in panel.elements.indices.reversed()) {
                 val e = panel.elements[i]
-                if (e.alpha < 0.4f || !(e.interactive || e.blocks)) continue
+                if (e.alpha * e.appear < 0.4f || !(e.interactive || e.blocks)) continue
                 if (abs(x - e.x) <= e.w / 2 + e.hitPad && abs(y - e.y) <= e.h / 2 + e.hitPad) {
-                    if (e.interactive) return Hit(panel, e, x - e.x, y - e.y, t)
+                    if (e.interactive) {
+                        // Hysteresis: the element that is already highlighted keeps the pointer while the ray stays
+                        // on it or just beside it, even when it has crossed into a neighbour by a hair. Without this
+                        // the highlight flickered between adjacent icons and tabs whenever the pointing hand or the
+                        // head wobbled by a fraction of a degree.
+                        val locked = lockElement
+                        if (locked != null && lockPanel === panel && locked !== e && holds(panel, locked, x, y)) return fill(panel, locked, x, y, t)
+                        return fill(panel, e, x, y, t)
+                    }
                     blocked = true
                 }
             }
-            if (blocked) return Hit(panel, null, x, y, t)
+            if (blocked) {
+                // Ray on the panel's glass: keep the highlighted element while the ray is still inside its margin.
+                val locked = lockElement
+                if (locked != null && lockPanel === panel && holds(panel, locked, x, y)) return fill(panel, locked, x, y, t)
+                return fill(panel, null, x, y, t)
+            }
         }
         // Allow page swipes from empty space too.
-        if (homeVisible && !scanning && home.intersect(eye, ray, tmp) && abs(tmp[0]) < 0.95f && abs(tmp[1]) < 0.75f) return Hit(home, null, tmp[0], tmp[1], tmp[2])
+        if (homeVisible && !scanning && home.intersect(eye, ray, tmp) && abs(tmp[0]) < 0.95f && abs(tmp[1]) < 0.75f) {
+            val locked = lockElement
+            if (locked != null && lockPanel === home && holds(home, locked, tmp[0], tmp[1])) return fill(home, locked, tmp[0], tmp[1], tmp[2])
+            return fill(home, null, tmp[0], tmp[1], tmp[2])
+        }
+        lockPanel = null
+        lockElement = null
         return null
+    }
+
+    /** True if [e] is still part of [panel] (not rebuilt away) and the ray point (x, y) is inside its sticky margin. */
+    private fun holds(panel: Panel, e: Element, x: Float, y: Float): Boolean {
+        if (!e.interactive || e.alpha * e.appear < 0.4f) return false
+        val els = panel.elements
+        var present = false
+        for (i in 0 until els.size) if (els[i] === e) { present = true; break }
+        if (!present) return false
+        return abs(x - e.x) <= e.w / 2 + e.hitPad + STICKY && abs(y - e.y) <= e.h / 2 + e.hitPad + STICKY
+    }
+
+    /** Fills [hitBuf] with a hit at panel-local (x, y); interactive elements become the sticky one. */
+    private fun fill(panel: Panel, e: Element?, x: Float, y: Float, t: Float): Hit {
+        if (e != null && e.interactive) {
+            lockPanel = panel
+            lockElement = e
+        } else if (lockPanel === panel) {
+            lockPanel = null
+            lockElement = null
+        }
+        val h = hitBuf
+        h.panel = panel
+        h.element = e
+        h.x = if (e != null) x - e.x else x
+        h.y = if (e != null) y - e.y else y
+        h.t = t
+        return h
     }
 
     private fun updateDwell(dt: Float) {
         val e = hit?.element
-        if (!prefs.dwell || handSeen || isDown || e == null || e.grab) {
+        // With look-to-type the hand is ignored, so gaze-to-select dwells on keyboard keys like on any button.
+        if (!prefs.dwell || (handSeen && !gazeTyping) || isDown || e == null || e.grab) {
             dwell = 0f
             dwellElement = e
             return
@@ -1243,26 +1977,66 @@ class Scene(
         environment.update(dt)
         refreshStatus()
         if (toast.visible && now > toastUntil) toast.visible = false
+        // The silent room search runs in the background: it has no panel, so the home view and open windows stay
+        // usable and only the status pill mentions it ("Finding room").
+        syncPlaneFinding()
+        if (room.worldLocked && room.learnedDirty && now - learnSavedAt > LEARN_SAVE_MS) saveLearnedNow()
         if (scanning) updateScan() else if (locating) updateLocate()
-        scan.visible = scanning || locating
-        home.visible = homeVisible && !scanning && !locating
+        scan.visible = scanning
+        val wasHome = home.visible
+        home.visible = homeVisible && !scanning
         tabs.visible = home.visible
         status.visible = home.visible
+        // Room tracking: the app library (home view, tabs and status pill) floats in the room instead of being
+        // tied to the eyes. Every time it opens it is placed in front of the gaze and then stays where it is
+        // while looking and walking around, so walking up to it brings it closer (bigger), it does not shrink.
+        // Without room tracking there is no room position to float in, so it follows the head as before.
+        home.free = room.active
+        tabs.free = room.active
+        status.free = room.active
+        // The library appears in front of the gaze when it opens, and it is placed again when the room
+        // becomes ready while it is already showing (otherwise it would fly to an old, stale room position).
+        val roomReady = room.active && !roomWasActive
+        roomWasActive = room.active
+        if (home.visible && room.active && (!wasHome || roomReady)) placeHomeUi(deg(atan2(headNow[8], headNow[10])), true)
         val grabbing = isDown && pressed?.element?.grab == true
         wallAlpha += ((if (scanning) 1f else if (grabbing) 0.8f else 0f) - wallAlpha) * ease
-        pageAnim += (page - pageAnim) * ease
+        // Page swipes glide over on a light spring and settle instead of stopping dead.
+        pageV += ((page - pageAnim) * PAGE_K - pageV * PAGE_C) * dt
+        pageAnim += pageV * dt
+        if (abs(page - pageAnim) < 0.0008f && abs(pageV) < 0.004f) { pageAnim = page.toFloat(); pageV = 0f }
         if (wrist.visible) {
             if (hit?.panel === wrist) wristUntil = maxOf(wristUntil, now + 2000)
             if (now > wristUntil || scanning) wrist.visible = false
         }
-        for (p in listOf(home, tabs, status, toast, scan, wrist)) p.update(ease, eye)
-        for (w in windows) {
+        for (p in framePanels) p.update(ease, eye)
+        val kbGrabbed = isDown && pressed?.panel === kb.panel && pressed?.element?.grab == true
+        kb.update(dt, ease, eye, if (isDown) pressed?.element else null, kbGrabbed, headYaw(), thermal.level)
+        updateIme(now)
+        for (wi in 0 until windows.size) {
+            val w = windows[wi]
             w.panel.visible = !homeVisible && !scanning && (cinema == null || cinema === w)
-            w.panel.update(if (isDown && pressed?.panel === w.panel) 1f - exp(-dt * 16f) else ease, eye)
+            w.panel.update(if (isDown && pressed?.panel === w.panel) 1f - exp(-dt * 16f) else ease, eye, dt)
             w.updateTexture()
             if (w.consumeResize()) buildWindow(w)
-            w.panel.elements.firstOrNull { it.window != null }?.let {
-                it.alpha += ((if (w.hasFrame && w.hadContent) 1f else 0f) - it.alpha) * ease
+            // Fade the connection title out under the picture: plain index loop, nothing allocated per frame.
+            val els = w.panel.elements
+            for (k in 0 until els.size) {
+                val te = els[k]
+                if (te.window != null) {
+                    te.alpha += ((if (w.hasFrame && w.hadContent) 1f else 0f) - te.alpha) * ease
+                    break
+                }
+            }
+        }
+        // Closed windows zoom out and fade (a quarter of a second); then their texture is released.
+        for (i in closing.size - 1 downTo 0) {
+            val g = closing[i]
+            g.panel.visible = false
+            g.panel.update(ease, eye, dt)
+            if (g.panel.alpha < 0.02f) {
+                g.releaseTexture()
+                closing.removeAt(i)
             }
         }
         // Decoding costs battery and frame time, so the PC stream runs only while its window is actually shown.
@@ -1278,16 +2052,96 @@ class Scene(
             }
         }
         if (tab == Tab.APPS) layoutPages()
+        // Store the window layout a moment after the user stopped moving things (and immediately on leaving VR).
+        if (layoutDirtyAt != 0L && !isDown && now - layoutDirtyAt > LAYOUT_SAVE_DELAY_MS) saveLayoutNow()
 
         hit = pick()
         if (isDown) drag()
         updateDwell(dt)
         val over = hit?.element
-        for (p in panels()) for (e in p.elements) {
-            val target = if (e === over && (e.onClick != null || e.grab)) 1f else 0f
-            e.hover += (target - e.hover) * ease
-            e.press += ((if (isDown && pressed?.element === e) 1f else 0f) - e.press) * ease
+        // A quicker ease for the highlight and the press flash, so pointing feels responsive, not floaty.
+        val easeFast = 1f - exp(-dt * 16f)
+        val order = panels()
+        for (pi in 0 until order.size) {
+            val p = order[pi]
+            // Keycaps, pills and the grab bar of the keyboard ease in Keyboard.updateHover (proximity glow).
+            if (p === kb.panel) continue
+            val els = p.elements
+            for (ei in 0 until els.size) {
+                val e = els[ei]
+                val target = if (e === over && (e.onClick != null || e.grab)) 1f else 0f
+                e.hover += (target - e.hover) * easeFast
+                e.press += ((if (isDown && pressed?.element === e) 1f else 0f) - e.press) * easeFast
+            }
         }
+        // Direct fingertip typing: while the keyboard is shown and a hand is in view (no pinch in progress),
+        // the pointer ray already goes through the index fingertip. The fingertip types a key when it comes
+        // down to the keyboard plane; the gap is how far the fingertip still is from that plane along the ray.
+        val kbShown = kb.visible && kb.panel.alpha > 0.4f
+        // Look-to-type (gaze on the keyboard) turns fingertip typing off: the gaze pointer does the typing.
+        val fingerMode = kbShown && handSeen && !isDown && !headGaze && pointerActive && !gazeTyping
+        val hitKb = kbShown && kb.panel.intersect(eye, ray, kbTmp)
+        val gap = if (hitKb) kbTmp[2] - (handDepth - FingerTap.AHEAD) else 10f
+        var approach = 1f
+        if (fingerMode) {
+            val inPanel = hitKb && abs(kbTmp[0]) < Keyboard.W * 0.5f && abs(kbTmp[1]) < Keyboard.H * 0.5f
+            val fired = fingerTap.update(dt, inPanel, gap)
+            fingerOn = fingerTap.down && inPanel
+            if (fired) {
+                val key = kb.keyAt(kbTmp[0], kbTmp[1])
+                if (key != null) kb.directTap(key)
+                kb.touchNow(now)
+                if (now - fingerLogAt > 400L) {
+                    fingerLogAt = now
+                    Log.i("Loomis", String.format(Locale.US, "finger tap: px=%.2f py=%.2f gap=%.3f palm=%.2f", kbTmp[0], kbTmp[1], gap, handDepth))
+                }
+            } else if (fingerTap.down) {
+                kb.touchNow(now)
+            }
+            approach = ((FingerTap.ARM - gap) / (FingerTap.ARM - FingerTap.FIRE)).coerceIn(0.35f, 1f)
+        } else {
+            fingerTap.reset()
+            fingerOn = false
+        }
+        val fingerKey = if (fingerMode && fingerOn) over?.takeIf { kb.isKey(it) } else null
+        // Proximity hover: the pointer ray near the keyboard (or on its platter) lights up nearby keys. With a
+        // fingertip the key under it brightens as the fingertip approaches the glass, like visionOS keycaps.
+        val near = hitKb && !fingerMode && (hit?.panel === kb.panel || (hit == null && abs(kbTmp[0]) < 0.50f && abs(kbTmp[1]) < 0.33f))
+        // Runs whenever the keyboard is shown, even with the pointer gone (finger lifted, looking away), so
+        // highlights always ease back; otherwise the last key stayed lit (over is null then, so targets are 0).
+        if (kb.panel.visible) kb.updateHover(dt, near, kbTmp[0], kbTmp[1], over, if (isDown) pressed?.element else null, thermal.level, approach, fingerKey)
+    }
+
+    /**
+     * Auto-popup for the floating keyboard. When the user taps a text field in the focused app window, the
+     * phone's own keyboard would slide up inside the window on the virtual display. The shell service watches
+     * for it; as soon as it is really showing, BACK hides it (the field stays focused and the app does not go
+     * back) and the floating keyboard opens instead. The watcher runs only while an app window is in front,
+     * and the keyboard stays open until it is dismissed (X, wrist menu or the home view).
+     */
+    private fun updateIme(now: Long) {
+        val app = (focused as? AppWindow)?.takeIf {
+            !it.closed && !homeVisible && !scanning && it.displayId >= 0
+        }
+        val want = app != null && shell.service != null
+        if (want != imeWatching) {
+            imeWatching = want
+            shell.call { it.watchIme(want) }
+        }
+        if (app == null || now < nextImeCheck) return
+        nextImeCheck = now + 90L
+        // Cached display id of the showing system keyboard (consumed on read); 0 when none is showing.
+        val shownOn = shell.call { it.takeImeShownDisplay() } ?: 0
+        if (shownOn <= 0 || shownOn != app.displayId) return
+        // The watcher can report the same keyboard once more before the system has finished hiding it: never
+        // send BACK twice in quick succession, or the second one would leave the app instead of the keyboard.
+        if (now - imeBackAt < IME_BACK_GUARD_MS) return
+        imeBackAt = now
+        for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            shell.call { it.key(shownOn, action, KeyEvent.KEYCODE_BACK, 0) }
+        }
+        // kb.open keeps the typed text if the keyboard is already open (e.g. the user tapped another field).
+        if (!kb.visible) kb.open(headYaw())
     }
 
     private fun layoutPages() {
@@ -1310,9 +2164,14 @@ class Scene(
 
     fun draw(head: FloatArray, viewProj: FloatArray, tan: FloatArray) {
         environment.draw(head, tan, viewProj, eye)
-        Matrix.transposeM(headInv, 0, head, 0)
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
-        for (program in arrayOf(quad, quadExternal)) {
+        // Glass panels (tab dock, status pill, cards, scan panel) show a blurred copy of the room, environment or
+        // camera behind them: the backdrop is read from the small mip levels of the environment texture that the
+        // sky pass just bound to unit 0, so the glass costs one texture lookup and no extra pass or blur texture.
+        // The keyboard platter (KEYGLASS) and its title bar (KEYBAR) use the same blurred backdrop lookup.
+        Matrix.transposeM(headInv, 0, head, 0)
+        Gl.bind(0, environment.texture)
+        for (program in drawPrograms) {
             program.use()
             glUniformMatrix4fv(program["uViewProj"], 1, false, viewProj, 0)
             glUniformMatrix4fv(program["uHeadInv"], 1, false, headInv, 0)
@@ -1324,8 +2183,15 @@ class Scene(
             glUniform1f(program["uFade"], environment.fade)
         }
         if (wallAlpha > 0.02f) drawWalls(viewProj)
-        Gl.bind(0, environment.texture)
-        for (panel in panels().asReversed()) for (e in panel.elements) drawElement(panel, e)
+        curProgram = 0
+        curTex1 = -1
+        // Farthest panel first, nearest last; index loops so drawing allocates nothing.
+        val order = panels()
+        for (i in order.size - 1 downTo 0) {
+            val panel = order[i]
+            val els = panel.elements
+            for (k in 0 until els.size) drawElement(panel, els[k])
+        }
         drawPointer()
     }
 
@@ -1344,15 +2210,22 @@ class Scene(
     }
 
     private fun drawElement(panel: Panel, e: Element) {
-        val alpha = e.alpha * panel.alpha
+        val alpha = e.alpha * e.appear * e.fade * panel.alpha
         if (alpha < 0.01f) return
         val program = if (e.window != null) quadExternal else quad
-        program.use()
-        val scale = 1f - e.press * 0.05f
-        place(panel.matrix, e.x, e.y, e.z + e.lift * e.hover * 0.6f, scale)
+        if (program.id != curProgram) {
+            program.use()
+            curProgram = program.id
+        }
+        val scale = (1f - e.press * 0.05f) * (1f + e.grow * e.hover)
+        val y = e.y + e.rise
+        // Sliding elements (switch knobs) are drawn at their animated x.
+        val x = if (e.xTarget.isNaN()) e.x else e.xNow
+        place(panel.matrix, x, y, e.z + e.lift * e.hover * 0.6f, scale)
         glUniformMatrix4fv(program["uModel"], 1, false, model, 0)
         glUniform1i(program["uMode"], e.mode)
         glUniform2f(program["uSize"], e.w, e.h)
+        glUniform1f(program["uParam"], if (e.mode == Shaders.KEYCAP) e.press else e.fx)
         glUniform1f(program["uPad"], if (e.mode == Shaders.SHADOW) 0.14f else 0.006f)
         glUniform1f(program["uRadius"], e.radius)
         glUniform1f(program["uAlpha"], alpha)
@@ -1362,16 +2235,28 @@ class Scene(
         if (h != null && h.element === e) glUniform2f(program["uHit"], h.x, h.y)
         if (e.window != null) {
             glUniformMatrix4fv(program["uTexM"], 1, false, e.window!!.texMatrix, 0)
-            Gl.bind(1, e.tex, GLES11Ext.GL_TEXTURE_EXTERNAL_OES)
+            if (!curTex1Ext || curTex1 != e.tex) {
+                Gl.bind(1, e.tex, GLES11Ext.GL_TEXTURE_EXTERNAL_OES)
+                curTex1 = e.tex
+                curTex1Ext = true
+            }
         } else if (e.tex != 0) {
-            Gl.bind(1, e.tex)
+            if (curTex1Ext || curTex1 != e.tex) {
+                Gl.bind(1, e.tex)
+                curTex1 = e.tex
+                curTex1Ext = false
+            }
         }
         drawUnit()
         if (e.front != 0) {
-            place(panel.matrix, e.x, e.y, e.z + 0.004f + e.lift * e.hover, scale * (1f + 0.05f * e.hover))
+            place(panel.matrix, x, y, e.z + 0.004f + e.lift * e.hover, scale * (1f + 0.05f * e.hover))
             glUniformMatrix4fv(program["uModel"], 1, false, model, 0)
             glUniform1f(program["uHover"], 0f)
-            Gl.bind(1, e.front)
+            if (curTex1Ext || curTex1 != e.front) {
+                Gl.bind(1, e.front)
+                curTex1 = e.front
+                curTex1Ext = false
+            }
             drawUnit()
         }
     }
@@ -1380,7 +2265,10 @@ class Scene(
         if (!pointerActive) return
         val t = (hit?.t ?: 2f) * 0.97f
         billboard(ray, t)
-        quad.use()
+        if (curProgram != quad.id) {
+            quad.use()
+            curProgram = quad.id
+        }
         glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
         glUniform1f(quad["uPad"], 0.004f)
         glUniform1f(quad["uHover"], 0f)
@@ -1391,14 +2279,17 @@ class Scene(
         glUniform2f(quad["uSize"], size, size)
         glUniform1f(quad["uRadius"], size / 2)
         drawUnit()
-        val ring = if (handSeen) closeness.coerceAtLeast(0.01f) else if (dwell > 0.12f) dwell else 0f
+        // While typing by gaze the hand is ignored: no fingertip marks, no pinch ring, only the gaze dot (and the
+        // dwell ring when gaze-to-select is on).
+        val handRing = handSeen && !gazeTyping
+        val ring = if (handRing) closeness.coerceAtLeast(0.01f) else if (dwell > 0.12f) dwell else 0f
         if (ring > 0f) {
             glUniform1i(quad["uMode"], Shaders.RING)
             glUniform2f(quad["uSize"], t * 0.042f, t * 0.042f)
             glUniform1f(quad["uParam"], ring)
             drawUnit()
         }
-        if (handSeen) drawFingertips(t)
+        if (handRing) drawFingertips(t)
     }
 
     private fun billboard(dir: FloatArray, t: Float) {
@@ -1412,7 +2303,7 @@ class Scene(
     private fun drawFingertips(depth: Float) {
         // The camera image sits at infinity; markers must too, so they line up with the finger in both eyes.
         val t = if (environment.realWorld) 20f else depth
-        val dir = FloatArray(3)
+        val dir = tipDir
         for (i in 0 until 10 step 2) {
             val main = i < 4
             toWorld(tips[i], tips[i + 1], dir)
@@ -1448,6 +2339,25 @@ class Scene(
         const val MAX_WINDOWS = 3
         /** A hidden PC window stops receiving after this long (ms). */
         const val PC_IDLE_PAUSE_MS = 10_000L
+        /** Window moves are stored this long (ms) after the last change; leaving VR stores them at once. */
+        const val LAYOUT_SAVE_DELAY_MS = 1200L
+        /** While the room map grows silently, it is written back this often (ms) when new surfaces or points came in. */
+        const val LEARN_SAVE_MS = 20_000L
+        /** Extra reach (m, panel units) around a highlighted element that keeps it highlighted against pointer wobble. */
+        const val STICKY = 0.010f
+        /** Gap between the back of a window and a scanned wall it stands against (m). */
+        const val WALL_GAP = 0.04f
+        /** Gap between the bottom edge of a standing window and the floor, table or desk top it rests on (m). */
+        const val SNAP_GAP = 0.014f
+        /** A surface is used for snapping when the requested place is at most this far (m) in front of it. */
+        const val SNAP_REACH = 0.5f
+        /** After hiding the system keyboard with BACK, wait this long (ms) before ever sending another BACK. */
+        const val IME_BACK_GUARD_MS = 650L
+        /** Height of the status pill: above the tallest app-library panel (Settings), so the two never overlap. */
+        private const val STATUS_PITCH = 24f
+        /** Page-swipe spring: stiffness and damping (lightly under-damped, so a page glides in and settles). */
+        private const val PAGE_K = 260f
+        private const val PAGE_C = 26f
         private val DWELL_COS = cos(rad(1.3f))
 
         /** 4-5-4 honeycomb layout. */

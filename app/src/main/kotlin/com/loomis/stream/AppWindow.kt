@@ -46,6 +46,13 @@ class AppWindow(val app: AppEntry, startWide: Boolean, private val shell: ShellC
         shell.call { it.resizeDisplay(displayId, pixelW, pixelH, DPI) }
     }
 
+    override fun restorePixels(width: Int, height: Int) {
+        if (width == pixelW && height == pixelH) return
+        pixelW = width
+        pixelH = height
+        texture.setDefaultBufferSize(pixelW, pixelH)
+    }
+
     /** The window follows the app's requested orientation; rate-limited so it doesn't flip back and forth. */
     override fun flip(force: Boolean): Boolean {
         val now = SystemClock.uptimeMillis()
