@@ -180,6 +180,8 @@ void main(){
     const val KEYCAP = 6
     /** Keyboard top bar: dark navy, only its top corners rounded. */
     const val KEYBAR = 7
+    /** Custom VR reticle shapes (dot/ring/crosshair/plus) selected via uParam. */
+    const val RETICLE = 8
 
     fun quadF(external: Boolean) = """#version 300 es
 ${if (external) "#extension GL_OES_EGL_image_external_essl3 : require" else ""}
@@ -187,6 +189,7 @@ precision highp float;
 in vec2 vP; in vec2 vUv; in vec3 vW; out vec4 o;
 uniform int uMode; uniform vec2 uSize; uniform float uRadius, uAlpha, uHover, uParam, uPad, uFade;
 uniform vec4 uColor; uniform vec2 uHit; uniform mat4 uTexM;
+uniform vec4 uBorderColor; uniform float uBorderWidth;
 uniform ${if (external) "samplerExternalOES" else "sampler2D"} uTex;
 uniform sampler2D uEnv; uniform mat4 uHeadInv; uniform int uCamera; uniform vec2 uCamTan;
 $EQUIRECT
@@ -232,6 +235,27 @@ void main(){
     float ring = smoothstep(R*0.72-w,R*0.72,r)*(1.0-smoothstep(R-w,R,r));
     float a = atan(vP.x,vP.y)/(2.0*PI); a = a<0.0?a+1.0:a;
     o = vec4(uColor.rgb, ring*(a<uParam?1.0:0.22)*uColor.a*uAlpha); return;
+  }
+  if(uMode==$RETICLE){
+    float R = b.x;
+    float r = length(vP);
+    float w = max(fwidth(r), R*0.04);
+    float shape = 0.0;
+    int kind = int(uParam + 0.5);
+    if(kind==1){
+      shape = smoothstep(R*0.62-w, R*0.62, r)*(1.0-smoothstep(R-w, R, r));
+    } else if(kind==2){
+      float ax = abs(vP.x), ay = abs(vP.y);
+      float bar = (ay < R*0.14 && ax > R*0.28 && ax < R) || (ax < R*0.14 && ay > R*0.28 && ay < R) ? 1.0 : 0.0;
+      float centerDot = 1.0 - smoothstep(R*0.16-w, R*0.16+w, r);
+      shape = max(bar, centerDot);
+    } else if(kind==3){
+      float ax = abs(vP.x), ay = abs(vP.y);
+      shape = (ay < R*0.16 && ax < R) || (ax < R*0.16 && ay < R) ? 1.0 : 0.0;
+    } else {
+      shape = 1.0 - smoothstep(R-w, R+w, r);
+    }
+    o = vec4(uColor.rgb, shape*uColor.a*uAlpha); return;
   }
   if(uMode==$KEYBAR){
     // Dark slate-blue title bar fused to the top of the platter: slightly translucent like the rest of the
@@ -316,6 +340,11 @@ void main(){
     m = max(m,(1.0-smoothstep(-aa,aa*0.2,d-0.0050*pr))*pr);
     c = vec4(face,clamp(a,0.0,1.0));
   }
+  if(uBorderWidth>0.0005 && uBorderColor.a>0.001 && (uMode==$GLASS || uMode==$IMAGE)){
+    float bw = uBorderWidth;
+    float border = smoothstep(-bw-aa, -bw, d)*(1.0-smoothstep(0.0, aa, d));
+    c.rgb = mix(c.rgb, uBorderColor.rgb, clamp(border*uBorderColor.a, 0.0, 1.0));
+  }
   if(uHover>0.001 && uMode!=$KEYCAP){ float h = length(vP-uHit)/max(0.09, min(b.x,b.y)*1.3); c.rgb += uHover*(0.07+0.20*exp(-h*h))*max(c.a,0.0); if(uMode==$SOLID) c.a=max(c.a,uHover*0.16); }
   o = vec4(c.rgb, c.a*m*uAlpha);
 }"""
@@ -326,7 +355,7 @@ void main(){ vUv=aUv; gl_Position=vec4(aPos,0.0,1.0); }"""
 
     const val LENS_F = """#version 300 es
 precision highp float;
-in vec3 vUv; out vec4 o; uniform sampler2D uTex; uniform float uChroma; uniform int uGrid;
+in vec3 vUv; out vec4 o; uniform sampler2D uTex; uniform float uChroma; uniform int uGrid; uniform float uVignette;
 vec3 sampleEye(vec2 uv, float eye){
   vec2 c = clamp(uv,0.001,0.999);
   vec2 t = vec2((c.x+eye)*0.5,c.y);
@@ -352,6 +381,11 @@ void main(){
     float crossHair = (mid.x<0.004 && mid.y<0.08) || (mid.y<0.004 && mid.x<0.08) ? 1.0 : 0.0;
     c = mix(c, vec3(0.25, 0.85, 1.0), line * 0.45);
     c = mix(c, vec3(1.0, 0.85, 0.25), crossHair * 0.9);
+  }
+  if(uVignette>0.001){
+    float dist = length((uv - 0.5) * vec2(1.05, 1.05));
+    float vig = smoothstep(0.32, 0.72, dist) * clamp(uVignette, 0.0, 1.0);
+    c *= (1.0 - vig * 0.92);
   }
   o = vec4(c, 1.0);
 }"""
