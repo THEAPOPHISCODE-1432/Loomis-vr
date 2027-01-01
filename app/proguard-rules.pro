@@ -38,5 +38,11 @@
 -keep class com.google.ar.core.** { *; }
 -dontwarn com.google.ar.**
 
+# ---- Hybrid AI JNI bridge (llama.cpp) & ML Kit ----
+-keep class com.loomis.stream.ai.LocalLlamaBridge { *; }
+-keep class com.loomis.stream.ai.LocalLlamaBridge$TokenCallback { *; }
+-keep class com.google.mlkit.** { *; }
+-dontwarn com.google.mlkit.**
+
 # Crash reports show the file name only, not the real source files.
 -renamesourcefileattribute SourceFile

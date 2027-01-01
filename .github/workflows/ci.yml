@@ -22,10 +22,10 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Ensure Android SDK platform
+      - name: Ensure Android SDK platform, NDK and CMake
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" "build-tools;35.0.0" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list | grep "platforms;android-"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" "build-tools;35.0.0" "cmake;3.22.1" "ndk;27.2.12479018" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list | grep -E "platforms;android-|ndk;|cmake;"
 
       - name: Run unit tests and build debug APK
         run: |

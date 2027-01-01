@@ -5,10 +5,12 @@
     <!-- Deliberately not requested: HOME category, BOOT_COMPLETED, WRITE_SETTINGS, storage. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
-    <!-- Local network only: the optional PC screen window connects out to a PC on the same Wi-Fi.
-         The phone never listens for incoming connections. -->
+    <!-- Voice Assistant: requested at runtime only when the user enables/triggers voice. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Local network for PC screen streaming and optional Cloud AI (OpenAI / Gemini) when consented. -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
+    <!-- Allows Hybrid AI Auto mode to detect connectivity and fall back to offline Qwen3 immediately. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" tools:node="remove" />
     <uses-permission android:name="android.permission.WAKE_LOCK" tools:node="remove" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" tools:node="remove" />
@@ -23,6 +25,12 @@
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
     </queries>
 

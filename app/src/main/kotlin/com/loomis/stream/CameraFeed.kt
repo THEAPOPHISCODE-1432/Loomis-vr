@@ -43,7 +43,12 @@ class CameraFeed(
     private val onFrame: () -> Unit,
     private val onError: (String) -> Unit,
     private val pinch2: PinchDetector? = null,
+    private val onLandmarks: ((FloatArray) -> Unit)? = null,
 ) {
+    /** Returns a defensive copy of the latest camera bitmap in memory (used only when user triggers AI Vision). */
+    fun captureFrameCopy(): Bitmap? = synchronized(lock) {
+        frame?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, false)
+    }
     /** Desired max hand count (2 enables two-hand pinch resize/rotate). */
     @Volatile private var wantTwoHands = false
     @Volatile private var currentNumHands = 1
@@ -506,7 +511,17 @@ class CameraFeed(
             val turn = (ax * by - ay * bx) / (hypot(ax, ay) * hypot(bx, by)).coerceAtLeast(1e-5f)
             val label = result.handedness().getOrNull(index)?.firstOrNull()?.categoryName()
             val palm = when (label) { "Left" -> turn; "Right" -> -turn; else -> 0f }
-            if (index == 0) lastPalm = palm
+            if (index == 0) {
+                lastPalm = palm
+                if (onLandmarks != null) {
+                    val flat = FloatArray(42)
+                    for (j in 0 until 21.coerceAtMost(hand.size)) {
+                        flat[j * 2] = hand[j].x()
+                        flat[j * 2 + 1] = hand[j].y()
+                    }
+                    onLandmarks.invoke(flat)
+                }
+            }
             target.update(tips, gap, real / seen.coerceAtLeast(0.01f), palm)
             return gap
         }

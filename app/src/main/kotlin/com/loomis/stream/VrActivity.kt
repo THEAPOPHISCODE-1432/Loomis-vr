@@ -23,6 +23,10 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import com.loomis.stream.ai.AiKeyVault
+import com.loomis.stream.ai.HybridAiEngine
+import com.loomis.stream.ai.VrCommand
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -42,6 +46,12 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     private lateinit var camera: CameraFeed
     private lateinit var audio: AudioManager
     private lateinit var room: Room
+    private lateinit var aiVault: AiKeyVault
+    private lateinit var ai: HybridAiEngine
+    @Volatile private var pendingVisionCallback: ((android.graphics.Bitmap?) -> Unit)? = null
+    private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) ai.startVoice() else post { it.toast("Microphone permission needed for Voice AI") }
+    }
     private var roomOpened = false
     /** Peak rotation speed, decaying slowly; camera frames arrive late. */
     private var motion = 0f
@@ -112,7 +122,24 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         // Fixed 60 Hz (lower frame rate rather than resolution: less heat), not lowered when hot. Only this window's preference; system settings are untouched.
         window.attributes = window.attributes.apply { preferredRefreshRate = 60f }
         thermal = ThermalGuard(this, ::onHeat)
-        camera = CameraFeed(this, PinchDetector(pinchSink), { }, { m -> post { it.toast(m) } }, pinch2 = PinchDetector(pinch2Sink))
+        aiVault = AiKeyVault(this)
+        ai = HybridAiEngine(
+            context = this,
+            prefs = prefs,
+            vault = aiVault,
+            thermalLevel = { level },
+            onStateChanged = { post { it.onAiUpdated() } },
+            onExecuteCommand = ::dispatchAiCommand,
+            requestCameraFrame = ::captureAiFrame,
+        )
+        camera = CameraFeed(
+            this,
+            PinchDetector(pinchSink),
+            { },
+            { m -> post { it.toast(m) } },
+            pinch2 = PinchDetector(pinch2Sink),
+            onLandmarks = { lm -> post { it.onHandLandmarks(lm) } },
+        )
         camera.setGestureParams(prefs.gestureParams())
         // Plain real-world camera draws its preview straight on the GPU; the camera texture is made on the GL thread.
         camera.previewHost = object : CameraFeed.PreviewHost {
@@ -187,6 +214,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         camera.configure(passthrough = false, hands = false)
         head.stop()
         thermal.stop()
+        ai.onPause()
         clicks.stop()
         view.onPause()
         started = false
@@ -196,6 +224,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     override fun onDestroy() {
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
+        ai.close()
         camera.close()
         io.shutdownNow()
         Thread { if (io.awaitTermination(5, TimeUnit.SECONDS)) room.close() }.start()
@@ -222,6 +251,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         // By design, resolution and refresh rate never drop with heat. Heat is limited by stopping the
         // camera (43 °C) and leaving VR (47 °C).
         level = next
+        if (::ai.isInitialized) ai.checkResourceGuard()
         when (next) {
             ThermalGuard.Level.HOT -> {
                 post { it.toast("Phone is warm: camera paused (hand and room tracking stopped)") }
@@ -413,6 +443,84 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     override fun switchRoom(id: String): String? = SpatialStore.switchRoom(this, id)
 
     override fun createRoom(name: String): RoomProfile = SpatialStore.createRoom(this, name)
+
+    override fun aiSnapshot(): Scene.AiUiSnapshot = Scene.AiUiSnapshot(
+        busy = ai.busy,
+        listening = ai.voiceListening,
+        localLoaded = ai.isLocalLoaded(),
+        backend = ai.lastBackend,
+        status = ai.lastStatus,
+        prompt = ai.lastPrompt,
+        reply = ai.lastReply,
+        resourceLine = ai.ramAndThermalShort(),
+    )
+
+    override fun aiVoiceToggle() = runOnUiThread {
+        if (ai.voiceListening) ai.stopVoice()
+        else if (!ai.hasMicPermission()) micPermission.launch(android.Manifest.permission.RECORD_AUDIO)
+        else ai.startVoice()
+    }
+
+    override fun aiScanOcr() = ai.scanOcr()
+
+    override fun aiDescribeScene() = ai.describeScene()
+
+    override fun aiLoadToggle() {
+        if (ai.isLocalLoaded()) ai.unloadLocalModel() else ai.loadLocalModelAsync()
+    }
+
+    override fun aiCancel() = ai.cancel()
+
+    override fun aiQuickAsk(prompt: String) = ai.ask(prompt)
+
+    override fun aiDeviceLine(): String = ai.deviceLine()
+
+    private fun dispatchAiCommand(cmd: VrCommand): String {
+        val future = java.util.concurrent.CompletableFuture<String>()
+        view.queueEvent {
+            val s = scene
+            future.complete(if (s != null) s.executeAiCommand(cmd) else "VR view not ready")
+        }
+        return runCatching { future.get(1500, TimeUnit.MILLISECONDS) }.getOrDefault("Queued")
+    }
+
+    private fun captureAiFrame(callback: (android.graphics.Bitmap?) -> Unit) {
+        val direct = camera.captureFrameCopy()
+        if (direct != null) {
+            callback(direct)
+            return
+        }
+        // Fallback when ARCore or GPU preview owns the camera: capture current GL frame on GL thread.
+        pendingVisionCallback = callback
+    }
+
+    private fun fulfillVisionReadback() {
+        val cb = pendingVisionCallback ?: return
+        pendingVisionCallback = null
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        val buf = java.nio.ByteBuffer.allocateDirect(w * h * 4)
+        buf.order(java.nio.ByteOrder.nativeOrder())
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf)
+        buf.rewind()
+        io.execute {
+            val bmp = runCatching {
+                val raw = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+                raw.copyPixelsFromBuffer(buf)
+                // Flip vertically (OpenGL origin is bottom-left).
+                val m = android.graphics.Matrix().apply { postScale(1f, -1f) }
+                val flipped = android.graphics.Bitmap.createBitmap(raw, 0, 0, w, h, m, false)
+                raw.recycle()
+                if (stereo && flipped.width > flipped.height) {
+                    // Use the left eye view in stereo mode for clean OCR / vision labeling.
+                    val crop = android.graphics.Bitmap.createBitmap(flipped, 0, 0, flipped.width / 2, flipped.height)
+                    flipped.recycle()
+                    crop
+                } else flipped
+            }.getOrNull()
+            cb(bmp)
+        }
+    }
 
     override fun recenter() {
         if (!room.active) head.recenter()
@@ -640,6 +748,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         s.pointWithHand(headM, dt, stereo, touching)
         s.update(dt)
         if (stereo) drawStereo(s) else drawMono(s)
+        fulfillVisionReadback()
         recordDemo(s, dt)
     }
 

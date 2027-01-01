@@ -85,6 +85,24 @@ class Prefs(context: Context) {
     /** Spatial room visualizer mode: 0=Auto, 1=Off, 2=Planes, 3=Wireframe. */
     var roomVisualizer by int("roomVisualizer", 0, 0..RoomVisualizerMode.entries.lastIndex)
 
+    /** Hybrid AI preferences. Cloud API keys are NOT stored here; they live encrypted in AiKeyVault. */
+    var aiMode by int("aiMode", 0, 0..2) // 0=Auto, 1=Offline, 2=Cloud
+    var aiPrivateMode by bool("aiPrivateMode", false)
+    var aiCloudProvider by int("aiCloudProvider", 1, 0..1) // 0=OpenAI, 1=Gemini
+    var aiOpenAiModel by string("aiOpenAiModel", "gpt-4o-mini")
+    var aiGeminiModel by string("aiGeminiModel", "gemini-2.5-flash")
+    var aiLocalModelPath by string("aiLocalModelPath", "")
+    var aiLocalModelName by string("aiLocalModelName", "")
+    var aiCloudVisionConsent by bool("aiCloudVisionConsent", false)
+    var aiCloudVoiceConsent by bool("aiCloudVoiceConsent", false)
+    var aiVoiceTts by bool("aiVoiceTts", true)
+    var aiVoiceAutoOffline by bool("aiVoiceAutoOffline", true)
+    var aiCustomGestures by bool("aiCustomGestures", false)
+    var aiAutoUnload by bool("aiAutoUnload", true)
+    var aiUseGpuOffload by bool("aiUseGpuOffload", true)
+    var aiTargetThreads by int("aiTargetThreads", 4, 1..6)
+    var aiCtxSize by int("aiCtxSize", 2048, 512..4096)
+
     fun gestureParams(): GestureParams = GestureParams(
         pinchClose = pinchClosePct / 100f,
         pinchOpen = pinchOpenPct / 100f,

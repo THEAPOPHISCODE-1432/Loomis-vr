@@ -25,12 +25,48 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import com.loomis.stream.ai.AiKeyVault
+import com.loomis.stream.ai.AiMode
+import com.loomis.stream.ai.CloudProvider
+import com.loomis.stream.ai.LocalLlamaBridge
+import com.loomis.stream.ai.SnapdragonMonitor
 import rikka.shizuku.Shizuku
 
 /** Regular app screen: setup status, selection method and entry into VR. */
 class StartActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
+    private lateinit var aiVault: AiKeyVault
     private lateinit var list: LinearLayout
+    private var aiModelStatus: String? = null
+    private val aiExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    /** Imports a user-chosen Qwen3 1.7B GGUF model via SAF into app-private storage (no storage permission). */
+    private val pickGgufModel = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val name = runCatching {
+                contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull() ?: "qwen3-1.7b.gguf"
+            aiModelStatus = "Importing $name (0%)…"
+            render()
+            aiExecutor.execute {
+                try {
+                    val file = LocalLlamaBridge.importModel(this, uri, name) { pct ->
+                        if (pct % 10 == 0 || pct == 100) {
+                            aiModelStatus = "Importing $name ($pct%)…"
+                            runOnUiThread(::render)
+                        }
+                    }
+                    prefs.aiLocalModelPath = file.absolutePath
+                    prefs.aiLocalModelName = file.name
+                    aiModelStatus = "Imported ${file.name} (${file.length() / (1024 * 1024)} MB)"
+                } catch (e: Exception) {
+                    aiModelStatus = e.message ?: "Failed to import GGUF model"
+                }
+                runOnUiThread(::render)
+            }
+        }
+    }
     /** Stores the PC address field when leaving the start screen (the field may still have focus). */
     private var savePc: (() -> Unit)? = null
 
@@ -115,6 +151,7 @@ class StartActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         prefs = Prefs(this)
+        aiVault = AiKeyVault(this)
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         setContentView(ScrollView(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -147,6 +184,7 @@ class StartActivity : ComponentActivity() {
         Shizuku.removeBinderReceivedListener(binderReady)
         Shizuku.removeBinderDeadListener(binderDead)
         Shizuku.removeRequestPermissionResultListener(permission)
+        aiExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -424,6 +462,97 @@ class StartActivity : ComponentActivity() {
             ))
             addView(divider())
             addView(toggleRow("Record demo video", prefs.demo) { prefs.demo = it })
+        }
+
+        card {
+            addView(label("Hybrid AI (Qwen3 Offline + OpenAI / Gemini)", 17f, 700, TEXT))
+            addView(body(
+                "Run Qwen3 1.7B quantized locally via llama.cpp, or combine it with OpenAI and Google Gemini. " +
+                    "API keys are encrypted in Android Keystore. Camera images and voice audio are never uploaded without your consent.",
+            ))
+            addView(label(SnapdragonMonitor(this@StartActivity).formatSummary(ThermalGuard.Level.COOL), 13f, 500, TEXT_3).apply {
+                setPadding(0, 0, 0, dp(10))
+            })
+            val modeRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            AiMode.entries.forEachIndexed { idx, mode ->
+                val active = prefs.aiMode == idx
+                modeRow.addView(pill(mode.label, if (active) Pill.Primary else Pill.Tinted) {
+                    prefs.aiMode = idx; render()
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < 2) rightMargin = dp(6) })
+            }
+            addView(modeRow, params(bottom = 8))
+            addView(toggleRow("Private mode (strictly offline, no cloud uploads)", prefs.aiPrivateMode) { prefs.aiPrivateMode = it })
+            addView(divider())
+            addView(label("Offline model (Qwen3 1.7B Q4_K_M .gguf)", 14f, 600, TEXT).apply { setPadding(0, dp(10), 0, dp(4)) })
+            val modelLabel = aiModelStatus ?: if (prefs.aiLocalModelName.isNotEmpty()) "Ready: ${prefs.aiLocalModelName}" else "No local GGUF model imported yet."
+            addView(label(modelLabel, 13f, 500, TEXT_2).apply { setPadding(0, 0, 0, dp(8)) })
+            val modelBtns = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            modelBtns.addView(pill("Pick GGUF model…", Pill.Tinted) {
+                pickGgufModel.launch(arrayOf("*/*"))
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+            if (prefs.aiLocalModelPath.isNotEmpty()) {
+                modelBtns.addView(pill("Remove", Pill.Tinted) {
+                    LocalLlamaBridge.deleteModelFile(prefs.aiLocalModelPath)
+                    prefs.aiLocalModelPath = ""
+                    prefs.aiLocalModelName = ""
+                    aiModelStatus = "Model removed"
+                    render()
+                }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { minimumWidth = dp(86) })
+            }
+            addView(modelBtns, params(bottom = 10))
+            addView(divider())
+            addView(label("Cloud API keys (Android Keystore encrypted)", 14f, 600, TEXT).apply { setPadding(0, dp(10), 0, dp(6)) })
+            val provRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            CloudProvider.entries.forEachIndexed { idx, prov ->
+                provRow.addView(pill("Prefer ${prov.label}", if (prefs.aiCloudProvider == idx) Pill.Primary else Pill.Tinted) {
+                    prefs.aiCloudProvider = idx; render()
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx == 0) rightMargin = dp(6) })
+            }
+            addView(provRow, params(bottom = 8))
+            val openAiInput = EditText(this@StartActivity).apply {
+                hint = if (aiVault.hasOpenAiKey()) "OpenAI saved: ${aiVault.masked(aiVault.openAiKey)}" else "OpenAI API key (sk-...)"
+                setHintTextColor(TEXT_3); setTextColor(TEXT); textSize = 14f; isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(FIELD) }
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            addView(openAiInput, params(bottom = 6))
+            val geminiInput = EditText(this@StartActivity).apply {
+                hint = if (aiVault.hasGeminiKey()) "Gemini saved: ${aiVault.masked(aiVault.geminiKey)}" else "Google Gemini API key (AIza...)"
+                setHintTextColor(TEXT_3); setTextColor(TEXT); textSize = 14f; isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(FIELD) }
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            addView(geminiInput, params(bottom = 6))
+            val keyBtns = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            keyBtns.addView(pill("Save keys", Pill.Tinted) {
+                val ok1 = openAiInput.text.toString().trim()
+                val ok2 = geminiInput.text.toString().trim()
+                if (ok1.isNotEmpty()) aiVault.openAiKey = ok1
+                if (ok2.isNotEmpty()) aiVault.geminiKey = ok2
+                openAiInput.setText(""); geminiInput.setText("")
+                Toast.makeText(this@StartActivity, "API keys encrypted & saved", Toast.LENGTH_SHORT).show()
+                render()
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+            keyBtns.addView(pill("Clear keys", Pill.Tinted) {
+                aiVault.clearAll()
+                Toast.makeText(this@StartActivity, "API keys cleared", Toast.LENGTH_SHORT).show()
+                render()
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { minimumWidth = dp(96) })
+            addView(keyBtns, params(bottom = 8))
+            addView(divider())
+            addView(toggleRow("Allow sending camera images to cloud AI", prefs.aiCloudVisionConsent) { prefs.aiCloudVisionConsent = it })
+            addView(divider())
+            addView(toggleRow("Allow online speech recognition", prefs.aiCloudVoiceConsent) { prefs.aiCloudVoiceConsent = it })
+            addView(divider())
+            addView(toggleRow("Voice readback (Text-to-Speech)", prefs.aiVoiceTts) { prefs.aiVoiceTts = it })
+            addView(divider())
+            addView(toggleRow("Custom AI hand gestures (Peace/Fist/Thumb/Point)", prefs.aiCustomGestures) { prefs.aiCustomGestures = it })
+            addView(divider())
+            addView(toggleRow("Auto-unload Qwen3 on low RAM / heat", prefs.aiAutoUnload) { prefs.aiAutoUnload = it })
+            addView(divider())
+            addView(toggleRow("Prefer GPU offload when compiled", prefs.aiUseGpuOffload) { prefs.aiUseGpuOffload = it })
         }
 
         list.addView(pill("Start VR", Pill.Primary) { enter(true) }, params(top = 8))

@@ -7,6 +7,11 @@ import android.opengl.Matrix
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
+import com.loomis.stream.ai.AiMode
+import com.loomis.stream.ai.CloudProvider
+import com.loomis.stream.ai.CustomGesture
+import com.loomis.stream.ai.CustomGestureClassifier
+import com.loomis.stream.ai.VrCommand
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -63,10 +68,30 @@ class Scene(
         fun switchRoom(id: String): String? = null
         /** Creates a new empty named room slot and makes it active. */
         fun createRoom(name: String): RoomProfile = RoomProfile(id = "room", name = name)
+        /** Hybrid AI snapshot for the VR AI tab (read on GL thread; never blocks). */
+        fun aiSnapshot(): AiUiSnapshot = AiUiSnapshot()
+        fun aiVoiceToggle() {}
+        fun aiScanOcr() {}
+        fun aiDescribeScene() {}
+        fun aiLoadToggle() {}
+        fun aiCancel() {}
+        fun aiQuickAsk(prompt: String) {}
+        fun aiDeviceLine(): String = ""
     }
 
-    private enum class Tab { APPS, ENVIRONMENTS, SETTINGS, PC }
-    private enum class SettingsPage(val label: String) { GENERAL("General"), OPTICS("Optics"), HANDS("Hands"), WORKSPACE("Space"), ROOM("Room") }
+    data class AiUiSnapshot(
+        val busy: Boolean = false,
+        val listening: Boolean = false,
+        val localLoaded: Boolean = false,
+        val backend: String = "Unavailable",
+        val status: String = "",
+        val prompt: String = "",
+        val reply: String = "Ready.",
+        val resourceLine: String = "",
+    )
+
+    private enum class Tab { APPS, ENVIRONMENTS, SETTINGS, PC, AI }
+    private enum class SettingsPage(val label: String) { GENERAL("General"), OPTICS("Optics"), HANDS("Hands"), WORKSPACE("Space"), ROOM("Room"), AI("AI") }
 
     private val quad = Program(Shaders.QUAD_V, Shaders.quadF(false))
     private val quadExternal = Program(Shaders.QUAD_V, Shaders.quadF(true))
@@ -167,6 +192,7 @@ class Scene(
     private var inertiaV = 0.5f
     private val inertiaStep = FloatArray(2)
     private val twoHand = TwoHandTransform()
+    private val customGestures = CustomGestureClassifier()
     private var hand2Seen = false
     private var hand2Pressed = false
     private val hand2Tips = FloatArray(10)
@@ -380,13 +406,13 @@ class Scene(
     }
 
     private fun buildTabs(): Unit = tabs.rebuild {
-        tabs.add(Element(0f, 0f, 0.19f, 0.92f, Shaders.GLASS).apply { radius = 0.095f; color = floatArrayOf(0f, 0f, 0f, 0f) })
-        // Five buttons: no keyboard icon. The keyboard opens by itself when a window wants typing.
-        button(tabs, Glyph.APPS, 0f, 0.29f, 0.138f, tab == Tab.APPS) { show(Tab.APPS) }
-        button(tabs, Glyph.SCREEN, 0f, 0.145f, 0.138f, tab == Tab.PC) { show(Tab.PC) }
-        button(tabs, Glyph.ENVIRONMENT, 0f, 0f, 0.138f, tab == Tab.ENVIRONMENTS) { show(Tab.ENVIRONMENTS) }
-        button(tabs, Glyph.SETTINGS, 0f, -0.145f, 0.138f, tab == Tab.SETTINGS) { show(Tab.SETTINGS) }
-        button(tabs, Glyph.EXIT, 0f, -0.29f, 0.138f) { host.exit() }
+        tabs.add(Element(0f, 0f, 0.19f, 1.06f, Shaders.GLASS).apply { radius = 0.095f; color = floatArrayOf(0f, 0f, 0f, 0f) })
+        button(tabs, Glyph.APPS, 0f, 0.3875f, 0.132f, tab == Tab.APPS) { show(Tab.APPS) }
+        button(tabs, Glyph.SCREEN, 0f, 0.2325f, 0.132f, tab == Tab.PC) { show(Tab.PC) }
+        button(tabs, Glyph.SPARKLE, 0f, 0.0775f, 0.132f, tab == Tab.AI) { show(Tab.AI) }
+        button(tabs, Glyph.ENVIRONMENT, 0f, -0.0775f, 0.132f, tab == Tab.ENVIRONMENTS) { show(Tab.ENVIRONMENTS) }
+        button(tabs, Glyph.SETTINGS, 0f, -0.2325f, 0.132f, tab == Tab.SETTINGS) { show(Tab.SETTINGS) }
+        button(tabs, Glyph.EXIT, 0f, -0.3875f, 0.132f) { host.exit() }
     }
 
     /** Shows or hides the floating keyboard. */
@@ -416,7 +442,247 @@ class Scene(
             Tab.ENVIRONMENTS -> buildEnvironments()
             Tab.SETTINGS -> buildSettings()
             Tab.PC -> buildPc()
+            Tab.AI -> buildAi()
         }
+    }
+
+    /** Refreshes the VR AI tab when streaming tokens, voice transcripts, or model loads update. */
+    fun onAiUpdated() {
+        if (homeVisible && tab == Tab.AI) buildHome()
+    }
+
+    /** Called when CameraFeed emits 21 normalized 2D landmarks for the primary hand. */
+    fun onHandLandmarks(landmarks: FloatArray) {
+        if (!prefs.aiCustomGestures || scanning) return
+        val g = customGestures.update(landmarks, SystemClock.uptimeMillis())
+        if (g == CustomGesture.NONE) return
+        when (g) {
+            CustomGesture.PEACE_SIGN -> {
+                toast("Gesture: Voice AI")
+                host.aiVoiceToggle()
+            }
+            CustomGesture.FIST -> {
+                val target = focused?.takeIf { !it.closed && !homeVisible }
+                if (target != null) {
+                    close(target)
+                    toast("Gesture: Closed window")
+                } else if (host.aiSnapshot().busy) {
+                    host.aiCancel()
+                    toast("Gesture: Cancelled AI")
+                }
+            }
+            CustomGesture.THUMBS_UP -> {
+                saveCurrentPreset()
+                toast("Gesture: Workspace saved")
+            }
+            CustomGesture.POINT_UP -> {
+                if (windows.isNotEmpty()) {
+                    applyFormation(SnapFormation.ARC)
+                    toast("Gesture: Smart Arc layout")
+                }
+            }
+            CustomGesture.NONE -> Unit
+        }
+    }
+
+    /** Executes a typed [VrCommand] emitted by voice commands, Qwen3 local AI, or cloud AI. */
+    fun executeAiCommand(cmd: VrCommand): String = when (cmd) {
+        is VrCommand.OpenApp -> {
+            val q = cmd.query.trim().lowercase()
+            val match = apps.firstOrNull { it.label.equals(q, true) }
+                ?: apps.firstOrNull { it.label.lowercase().contains(q) }
+                ?: apps.firstOrNull { it.component.lowercase().contains(q) }
+            if (match != null) {
+                open(match)
+                "Opening ${match.label}"
+            } else "Couldn't find an app matching \"${cmd.query}\""
+        }
+        VrCommand.CloseFocused -> {
+            val target = focused?.takeIf { !it.closed }
+            if (target != null) { close(target); "Closed ${target.title}" } else "No window open"
+        }
+        VrCommand.CloseAll -> {
+            closeAll()
+            "Closed all windows"
+        }
+        is VrCommand.MoveWindow -> {
+            val w = focused?.takeIf { !it.closed } ?: return "No window open"
+            var dyaw = 0f; var dpitch = 0f
+            when (cmd.direction) {
+                "left" -> dyaw = cmd.stepDeg
+                "right" -> dyaw = -cmd.stepDeg
+                "up" -> dpitch = cmd.stepDeg * 0.65f
+                "down" -> dpitch = -cmd.stepDeg * 0.65f
+            }
+            place(w, w.panel.targetYaw + dyaw, (w.panel.targetPitch + dpitch).coerceIn(-55f, 55f), w.distance, snap = false)
+            "Moved window ${cmd.direction}"
+        }
+        is VrCommand.PushWindow -> {
+            val w = focused?.takeIf { !it.closed } ?: return "No window open"
+            push(w, cmd.factor)
+            String.format(Locale.US, "Window distance %.1f m", w.distance)
+        }
+        is VrCommand.ResizeWindow -> {
+            val w = focused?.takeIf { !it.closed } ?: return "No window open"
+            resize(w, cmd.delta)
+            String.format(Locale.US, "Window size %.0f%%", w.size * 100f)
+        }
+        is VrCommand.SetCurve -> {
+            val w = focused?.takeIf { !it.closed } ?: return "No window open"
+            w.curve = (cmd.percent / 100f).coerceIn(0f, 1f)
+            buildWindow(w)
+            "Set window curve to ${cmd.percent}%"
+        }
+        is VrCommand.SetOpacity -> {
+            val w = focused?.takeIf { !it.closed } ?: return "No window open"
+            w.opacity = (cmd.percent / 100f).coerceIn(AppWindowProfile.MIN_OPACITY, 1f)
+            buildWindow(w)
+            "Set window opacity to ${cmd.percent}%"
+        }
+        is VrCommand.SwitchEnvironment -> {
+            prefs.environment = cmd.kind
+            environment.select(cmd.kind)
+            host.settingsChanged()
+            "Switched environment to ${cmd.label}"
+        }
+        is VrCommand.ArrangeWindows -> {
+            applyFormation(cmd.formation)
+            "Arranged windows: ${cmd.formation.label}"
+        }
+        is VrCommand.SaveWorkspace -> {
+            saveCurrentPreset(cmd.name)
+            "Saved workspace ${cmd.name}"
+        }
+        is VrCommand.LoadWorkspace -> {
+            val q = cmd.name.trim().lowercase()
+            val match = workspacePresets.firstOrNull { it.name.lowercase().contains(q) || it.id.lowercase() == q }
+                ?: workspacePresets.firstOrNull()
+            if (match != null) { loadPreset(match); "Loaded workspace ${match.name}" }
+            else "No saved workspace matching \"${cmd.name}\""
+        }
+        VrCommand.GatherWindows -> { gather(); "Gathered windows" }
+        VrCommand.Recenter -> { host.recenter(); "Recentered view" }
+        VrCommand.ToggleKeyboard -> { toggleKeyboard(); if (kb.visible) "Keyboard opened" else "Keyboard hidden" }
+        VrCommand.ToggleHud -> { prefs.perfHud = !prefs.perfHud; host.settingsChanged(); if (prefs.perfHud) "Perf HUD enabled" else "Perf HUD hidden" }
+        VrCommand.ToggleCinema -> {
+            val w = focused?.takeIf { !it.closed } ?: return "No window open"
+            toggleCinema(w)
+            if (cinema === w) "Cinema mode on" else "Cinema mode off"
+        }
+        is VrCommand.SetVisualizer -> {
+            prefs.roomVisualizer = cmd.mode.ordinal
+            "Room visualizer: ${cmd.mode.label}"
+        }
+        is VrCommand.SwitchRoom -> {
+            val q = cmd.name.trim().lowercase()
+            val match = host.listRooms().rooms.firstOrNull { it.name.lowercase().contains(q) || it.id.lowercase() == q }
+            if (match != null) { switchToRoom(match); "Switched to room ${match.name}" }
+            else "No saved room matching \"${cmd.name}\""
+        }
+        VrCommand.OpenPcScreen -> { openPc(); "Opening PC screen" }
+        is VrCommand.SwitchPcMonitor -> {
+            val pc = pcWindow?.takeIf { !it.closed } ?: return "PC screen is not open"
+            pc.switchMonitor(cmd.indexOrNext)
+            "Switching PC monitor"
+        }
+        VrCommand.ScanTextOcr -> { host.aiScanOcr(); "Scanning text…" }
+        VrCommand.DescribeScene -> { host.aiDescribeScene(); "Analyzing scene…" }
+        is VrCommand.Translate -> { host.aiQuickAsk("Translate to ${cmd.targetLanguage}: ${cmd.text}"); "Translating…" }
+        is VrCommand.SetAiMode -> {
+            prefs.aiMode = cmd.mode.ordinal
+            "AI mode set to ${cmd.mode.label}"
+        }
+        is VrCommand.SetPrivateMode -> {
+            prefs.aiPrivateMode = cmd.enabled
+            "Private mode ${if (cmd.enabled) "on (offline only)" else "off"}"
+        }
+    }
+
+    private fun buildAi() {
+        val snap = host.aiSnapshot()
+        val w = 1.48f
+        home.add(Element(0f, 0f, w, 1.18f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
+        val modeLabel = if (prefs.aiPrivateMode) "PRIVATE" else AiMode.fromIndex(prefs.aiMode).label.uppercase()
+        label(home, "Hybrid AI  ·  $modeLabel", 0f, 0.47f, 0.052f, 700, 32f).z = 0.005f
+        val sub = buildString {
+            append(snap.backend)
+            if (snap.resourceLine.isNotEmpty()) append("  ·  ").append(snap.resourceLine)
+        }
+        label(home, sub, 0f, 0.375f, 0.030f, 500, 48f, alpha = 0.85f).z = 0.005f
+        if (snap.prompt.isNotEmpty()) {
+            label(home, "You: ${snap.prompt}", 0f, 0.285f, 0.030f, 550, 46f, alpha = 0.78f).z = 0.005f
+        }
+        // Dark inset response card showing up to 4 wrapped lines of real streaming/cloud/vision output.
+        home.add(Element(0f, 0.085f, w - 0.14f, 0.33f, Shaders.SOLID).apply {
+            radius = 0.045f; color = floatArrayOf(0f, 0f, 0f, 0.28f); z = 0.002f
+        })
+        val wrapped = wrapLines(snap.reply, 52, 4)
+        wrapped.forEachIndexed { idx, ln ->
+            val ly = 0.195f - idx * 0.072f
+            label(home, ln, -w / 2 + 0.11f, ly, 0.031f, 500, 46f, align = -1f).z = 0.006f
+        }
+        if (snap.status.isNotEmpty()) {
+            label(home, snap.status, 0f, -0.11f, 0.027f, 500, 50f, alpha = 0.75f).z = 0.005f
+        }
+
+        fun pillBtn(cx: Float, cy: Float, bw: Float, textLbl: String, accent: Boolean = false, action: () -> Unit) {
+            home.add(Element(cx, cy, bw, 0.095f, Shaders.SOLID).apply {
+                radius = 0.0475f
+                color = if (accent) floatArrayOf(0.22f, 0.56f, 0.96f, 0.90f) else floatArrayOf(1f, 1f, 1f, 0.16f)
+                hitPad = 0.01f
+                onClick = action
+            })
+            label(home, textLbl, cx, cy, 0.033f, 600, 18f).z = 0.008f
+        }
+        // Primary AI actions row
+        val r1 = -0.22f
+        pillBtn(-0.48f, r1, 0.29f, if (snap.listening) "Stop Mic" else "Voice AI", accent = snap.listening) { host.aiVoiceToggle() }
+        pillBtn(-0.16f, r1, 0.29f, "OCR Text") { host.aiScanOcr() }
+        pillBtn(0.16f, r1, 0.29f, "See Scene") { host.aiDescribeScene() }
+        pillBtn(0.48f, r1, 0.29f, if (snap.busy) "Stop" else if (snap.localLoaded) "Unload Qwen" else "Load Qwen") {
+            if (snap.busy) host.aiCancel() else host.aiLoadToggle()
+        }
+        // Quick VR control chips row
+        val r2 = -0.35f
+        pillBtn(-0.48f, r2, 0.29f, "Arc Layout") { executeAiCommand(VrCommand.ArrangeWindows(SnapFormation.ARC)) }
+        pillBtn(-0.16f, r2, 0.29f, "Meadow") { executeAiCommand(VrCommand.SwitchEnvironment(Environment.PHOTO_BASE + 1, "Meadow")) }
+        pillBtn(0.16f, r2, 0.29f, "Wireframe") { executeAiCommand(VrCommand.SetVisualizer(RoomVisualizerMode.WIREFRAME)) }
+        pillBtn(0.48f, r2, 0.29f, "Save Space") { executeAiCommand(VrCommand.SaveWorkspace("Quick")) }
+        // Mode & Private toggle row
+        val r3 = -0.475f
+        pillBtn(-0.43f, r3, 0.24f, "Auto", accent = !prefs.aiPrivateMode && prefs.aiMode == 0) {
+            prefs.aiPrivateMode = false; prefs.aiMode = 0; buildHome()
+        }
+        pillBtn(-0.16f, r3, 0.24f, "Offline", accent = !prefs.aiPrivateMode && prefs.aiMode == 1) {
+            prefs.aiPrivateMode = false; prefs.aiMode = 1; buildHome()
+        }
+        pillBtn(0.11f, r3, 0.24f, "Cloud", accent = !prefs.aiPrivateMode && prefs.aiMode == 2) {
+            prefs.aiPrivateMode = false; prefs.aiMode = 2; buildHome()
+        }
+        pillBtn(0.43f, r3, 0.34f, if (prefs.aiPrivateMode) "Private: ON" else "Private: OFF", accent = prefs.aiPrivateMode) {
+            prefs.aiPrivateMode = !prefs.aiPrivateMode; buildHome()
+        }
+    }
+
+    private fun wrapLines(text: String, maxCols: Int, maxLines: Int): List<String> {
+        val out = ArrayList<String>(maxLines)
+        val clean = text.replace("\r", "").replace('\n', ' ').trim()
+        if (clean.isEmpty()) return listOf("")
+        var idx = 0
+        while (idx < clean.length && out.size < maxLines) {
+            val end = (idx + maxCols).coerceAtMost(clean.length)
+            var cut = end
+            if (end < clean.length) {
+                val sp = clean.lastIndexOf(' ', end)
+                if (sp > idx + 12) cut = sp
+            }
+            var piece = clean.substring(idx, cut).trim()
+            if (out.size == maxLines - 1 && cut < clean.length) piece = piece.take((maxCols - 1).coerceAtLeast(1)) + "…"
+            out += piece
+            idx = cut
+            while (idx < clean.length && clean[idx] == ' ') idx++
+        }
+        return out
     }
 
     private fun buildApps() {
@@ -697,6 +963,27 @@ class Scene(
                     add("+ New room" to { createAndScanRoom() })
                 })
             }
+            SettingsPage.AI -> {
+                val modes = AiMode.entries
+                stepper("AI mode", modes[prefs.aiMode.coerceIn(0, modes.lastIndex)].label) {
+                    prefs.aiMode = (prefs.aiMode + it + modes.size) % modes.size
+                }
+                toggle("Private mode (no cloud uploads)", prefs.aiPrivateMode) { prefs.aiPrivateMode = it }
+                val providers = CloudProvider.entries
+                stepper("Cloud provider", providers[prefs.aiCloudProvider.coerceIn(0, providers.lastIndex)].label) {
+                    prefs.aiCloudProvider = (prefs.aiCloudProvider + it + providers.size) % providers.size
+                }
+                toggle("Cloud camera consent", prefs.aiCloudVisionConsent) { prefs.aiCloudVisionConsent = it }
+                toggle("Cloud voice consent", prefs.aiCloudVoiceConsent) { prefs.aiCloudVoiceConsent = it }
+                toggle("Voice readback (TTS)", prefs.aiVoiceTts) { prefs.aiVoiceTts = it }
+                toggle("Custom AI hand gestures", prefs.aiCustomGestures) { prefs.aiCustomGestures = it }
+                toggle("Auto-unload Qwen3 (RAM/heat)", prefs.aiAutoUnload) { prefs.aiAutoUnload = it }
+                val loaded = host.aiSnapshot().localLoaded
+                actionRow(listOf(
+                    (if (loaded) "Unload Qwen3" else "Load Qwen3") to { host.aiLoadToggle() },
+                    "Open AI tab" to { show(Tab.AI) },
+                ))
+            }
         }
     }
 
@@ -720,7 +1007,7 @@ class Scene(
         toast("Arranged: ${formation.label}")
     }
 
-    private fun saveCurrentPreset() {
+    private fun saveCurrentPreset(customName: String? = null) {
         if (windows.isEmpty()) {
             toast("Open windows first to save a preset")
             return
@@ -743,7 +1030,7 @@ class Scene(
         }
         val idx = (workspacePresets.size % WorkspaceStore.MAX_PRESETS) + 1
         val id = "preset_$idx"
-        val name = "Preset $idx (${items.size})"
+        val name = customName?.trim()?.takeIf { it.isNotEmpty() }?.take(20) ?: "Preset $idx (${items.size})"
         workspacePresets.removeAll { it.id == id }
         workspacePresets.add(WorkspacePreset(id, name, items))
         while (workspacePresets.size > WorkspaceStore.MAX_PRESETS) workspacePresets.removeAt(0)
