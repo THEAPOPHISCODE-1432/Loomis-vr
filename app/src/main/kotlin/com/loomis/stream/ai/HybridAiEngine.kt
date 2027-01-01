@@ -77,6 +77,18 @@ class HybridAiEngine(
         return "${hw.availRamMb}MB free · ${hw.thermal.name}" + (if (LocalLlamaBridge.isLoaded()) " · Qwen3 ON" else "")
     }
 
+    /** Context-aware recommendation using live VR window/controller/lighting state (no network call). */
+    fun recommendProfile(openWindows: Int, pcActive: Boolean, controllerConnected: Boolean, avgLuma: Float): Pair<com.loomis.stream.config.ProfileKind, String> =
+        com.loomis.stream.config.ProfileStore.recommendForContext(openWindows, pcActive, controllerConnected, avgLuma)
+
+    /** Asks the configured AI backend for gesture/controller mapping ideas tailored to the user's goal. */
+    fun suggestMapping(goal: String) {
+        ask(
+            "Suggest concise hand gesture and gamepad button mappings in Loomis VR for: $goal. Keep it to 3 short bullet lines.",
+            AiTask.CHAT,
+        )
+    }
+
     fun startVoice() {
         val preferOffline = prefs.aiPrivateMode || prefs.aiMode == AiMode.OFFLINE.ordinal || prefs.aiVoiceAutoOffline
         val allowCloudVoice = !prefs.aiPrivateMode && prefs.aiCloudVoiceConsent

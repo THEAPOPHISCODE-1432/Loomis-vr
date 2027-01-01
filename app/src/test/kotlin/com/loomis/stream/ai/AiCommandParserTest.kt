@@ -3,7 +3,10 @@ package com.loomis.stream.ai
 import com.loomis.stream.Environment
 import com.loomis.stream.RoomVisualizerMode
 import com.loomis.stream.SnapFormation
+import com.loomis.stream.input.GestureType
+import com.loomis.stream.input.VrInputAction
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -37,5 +40,23 @@ class AiCommandParserTest {
         assertEquals("Switching to the forest panorama now.", reply)
         assertTrue(cmd is VrCommand.SwitchEnvironment)
         assertEquals(Environment.PHOTO_BASE, (cmd as VrCommand.SwitchEnvironment).kind)
+    }
+
+    @Test fun parsesInteractionAndConfirmationCommands() {
+        assertEquals(VrCommand.TakeScreenshot, AiCommandParser.parse("take screenshot"))
+        assertEquals(VrCommand.ToggleGameMode, AiCommandParser.parse("activate game mode"))
+        assertEquals(VrCommand.SwitchProfile("gaming"), AiCommandParser.parse("switch to gaming profile"))
+        assertEquals(VrCommand.MediaAction(VrInputAction.MEDIA_NEXT), AiCommandParser.parse("next track"))
+        assertEquals(VrCommand.SetControllerProfile("gaming"), AiCommandParser.parse("controller profile gaming"))
+        assertEquals(VrCommand.RecommendSetup, AiCommandParser.parse("recommend setup"))
+        assertEquals(
+            VrCommand.SetGestureAction(GestureType.FIST, VrInputAction.HOME),
+            AiCommandParser.parse("gesture fist home"),
+        )
+        assertTrue(VrCommand.CloseAll.requiresConfirmation)
+        assertTrue(VrCommand.ResetProfiles.requiresConfirmation)
+        assertTrue(VrCommand.SetPrivateMode(false).requiresConfirmation)
+        assertFalse(VrCommand.SetPrivateMode(true).requiresConfirmation)
+        assertFalse(VrCommand.TakeScreenshot.requiresConfirmation)
     }
 }

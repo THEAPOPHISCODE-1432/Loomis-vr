@@ -3,6 +3,8 @@ package com.loomis.stream.ai
 import com.loomis.stream.Environment
 import com.loomis.stream.RoomVisualizerMode
 import com.loomis.stream.SnapFormation
+import com.loomis.stream.input.GestureType
+import com.loomis.stream.input.VrInputAction
 
 /**
  * Pure-Kotlin parser converting natural voice/text commands (or JSON actions emitted by Qwen3/OpenAI/Gemini)
@@ -35,7 +37,25 @@ sealed class VrCommand {
     data class Translate(val text: String, val targetLanguage: String) : VrCommand()
     data class SetAiMode(val mode: AiMode) : VrCommand()
     data class SetPrivateMode(val enabled: Boolean) : VrCommand()
+    data class SwitchProfile(val name: String) : VrCommand()
+    data object ToggleGameMode : VrCommand()
+    data object TakeScreenshot : VrCommand()
+    data class MediaAction(val action: VrInputAction) : VrCommand()
+    data class SetGestureAction(val gesture: GestureType, val action: VrInputAction) : VrCommand()
+    data class SetControllerProfile(val name: String) : VrCommand()
+    data object RecommendSetup : VrCommand()
+    data object ResetProfiles : VrCommand()
 }
+
+/** True for destructive or privacy-relaxing commands that must ask the user to confirm in VR before running. */
+val VrCommand.requiresConfirmation: Boolean
+    get() = when (this) {
+        VrCommand.CloseAll,
+        VrCommand.ResetProfiles,
+        -> true
+        is VrCommand.SetPrivateMode -> !enabled
+        else -> false
+    }
 
 object AiCommandParser {
     private val SPACE_RE = Regex("\\s+")
@@ -49,7 +69,8 @@ object AiCommandParser {
         "curve <0-100>, opacity <35-100>, env forest|meadow|rocks|winter|sky|lupin|camera, " +
         "arrange arc|side|focus|stack, save_workspace <name>, load_workspace <name>, gather, recenter, " +
         "keyboard, hud, cinema, visualizer auto|off|planes|wireframe, room <name>, pc_screen, next_monitor, " +
-        "ocr, describe_scene, ai_mode auto|offline|cloud, private on|off."
+        "ocr, describe_scene, ai_mode auto|offline|cloud, private on|off, profile <gaming|productivity|movies|reading|accessibility>, " +
+        "game_mode, screenshot, media play|next|prev, gesture <name> <action>, controller_profile <default|gaming|movies>, recommend_setup."
 
     /** Extracts an optional `ACTION: ...` directive emitted by an LLM, returning (cleanReply, command). */
     fun extractAction(rawReply: String): Pair<String, VrCommand?> {
@@ -86,6 +107,16 @@ object AiCommandParser {
             low.startsWith("ai_mode ") -> return matchAiMode(low.substring(8))
             low == "private on" -> return VrCommand.SetPrivateMode(true)
             low == "private off" -> return VrCommand.SetPrivateMode(false)
+            low.startsWith("profile ") -> return VrCommand.SwitchProfile(clean.substring(8).trim())
+            low.startsWith("controller_profile ") -> return VrCommand.SetControllerProfile(clean.substring(19).trim())
+            low.startsWith("gesture ") -> return parseGestureBinding(clean.substring(8).trim())
+            low == "game_mode" -> return VrCommand.ToggleGameMode
+            low == "screenshot" -> return VrCommand.TakeScreenshot
+            low == "recommend_setup" -> return VrCommand.RecommendSetup
+            low == "reset_profiles" -> return VrCommand.ResetProfiles
+            low == "media play" || low == "media pause" -> return VrCommand.MediaAction(VrInputAction.MEDIA_PLAY_PAUSE)
+            low == "media next" -> return VrCommand.MediaAction(VrInputAction.MEDIA_NEXT)
+            low == "media prev" || low == "media previous" -> return VrCommand.MediaAction(VrInputAction.MEDIA_PREV)
             low == "close_window" -> return VrCommand.CloseFocused
             low == "close_all" -> return VrCommand.CloseAll
             low == "pc_screen" -> return VrCommand.OpenPcScreen
@@ -163,7 +194,37 @@ object AiCommandParser {
         if (low in listOf("offline mode", "use offline ai", "go offline")) return VrCommand.SetAiMode(AiMode.OFFLINE)
         if (low in listOf("cloud mode", "use cloud ai", "go online")) return VrCommand.SetAiMode(AiMode.CLOUD)
         if (low in listOf("auto mode", "hybrid mode", "use auto ai")) return VrCommand.SetAiMode(AiMode.AUTO)
+        if (low in listOf("take screenshot", "screenshot", "capture screen", "capture vr")) return VrCommand.TakeScreenshot
+        if (low in listOf("game mode", "toggle game mode", "activate game mode", "gaming mode")) return VrCommand.ToggleGameMode
+        if (low in listOf("play", "pause", "play pause", "resume music", "pause video", "play video")) return VrCommand.MediaAction(VrInputAction.MEDIA_PLAY_PAUSE)
+        if (low in listOf("next track", "next song", "skip track")) return VrCommand.MediaAction(VrInputAction.MEDIA_NEXT)
+        if (low in listOf("previous track", "previous song", "prev track")) return VrCommand.MediaAction(VrInputAction.MEDIA_PREV)
+        if (low.contains("recommend profile") || low.contains("recommend setup") || low.contains("suggest setup")) return VrCommand.RecommendSetup
+        if (low in listOf("reset profiles", "reset all profiles")) return VrCommand.ResetProfiles
+        Regex("^(?:switch|use|activate|load)\\s+(?:to\\s+)?(?:profile\\s+)?(gaming|productivity|movies|reading|accessibility)(?:\\s+profile)?$").matchEntire(low)?.let {
+            return VrCommand.SwitchProfile(it.groupValues[1])
+        }
+        Regex("^(?:controller|gamepad)\\s+profile\\s+(default|gaming|movies|media)$").matchEntire(low)?.let {
+            return VrCommand.SetControllerProfile(it.groupValues[1])
+        }
+        Regex("^(?:map|bind|set)\\s+gesture\\s+([a-z_ ]+?)\\s+(?:to\\s+)([a-z_ ]+)$").matchEntire(low)?.let { m ->
+            return parseGestureBinding("${m.groupValues[1].trim().replace(' ', '_')} ${m.groupValues[2].trim().replace(' ', '_')}")
+        }
         return null
+    }
+
+    private fun parseGestureBinding(body: String): VrCommand.SetGestureAction? {
+        val parts = body.split(' ').filter { it.isNotEmpty() }
+        if (parts.size < 2) return null
+        val gRaw = parts[0].uppercase()
+        val aRaw = parts.drop(1).joinToString("_").uppercase()
+        val gesture = GestureType.entries.firstOrNull {
+            it.name.equals(gRaw, true) || it.label.replace(' ', '_').equals(gRaw, true)
+        } ?: return null
+        val action = VrInputAction.entries.firstOrNull {
+            it.name.equals(aRaw, true) || it.label.replace(' ', '_').equals(aRaw, true)
+        } ?: return null
+        return VrCommand.SetGestureAction(gesture, action)
     }
 
     private fun matchEnv(raw: String): VrCommand.SwitchEnvironment? {
