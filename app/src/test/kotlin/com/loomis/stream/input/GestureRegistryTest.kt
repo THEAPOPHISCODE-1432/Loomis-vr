@@ -42,7 +42,13 @@ class GestureRegistryTest {
     }
 
     @Test fun detectsSwipeRightAndCircle() {
+        val unbound = GestureRegistry(holdMs = 900L, cooldownMs = 500L)
+        for (i in 0..7) {
+            assertNull(unbound.update(frame(baseHand(shiftX = -0.25f + i * 0.06f), ts = 1000L + i * 45L)))
+        }
+
         val reg = GestureRegistry(holdMs = 900L, cooldownMs = 500L)
+        reg.setAction(GestureType.SWIPE_RIGHT, VrInputAction.SWITCH_WINDOW)
         var swipe: GestureEvent? = null
         for (i in 0..7) {
             val ev = reg.update(frame(baseHand(shiftX = -0.25f + i * 0.06f), ts = 1000L + i * 45L))
@@ -52,6 +58,7 @@ class GestureRegistryTest {
         assertEquals(GestureType.SWIPE_RIGHT, swipe!!.type)
 
         val reg2 = GestureRegistry(holdMs = 900L, cooldownMs = 500L)
+        reg2.setAction(GestureType.CIRCLE_CW, VrInputAction.NEXT_ENVIRONMENT)
         var circle: GestureEvent? = null
         for (i in 0..11) {
             val a = i * (Math.PI * 2.0 / 10.0)
