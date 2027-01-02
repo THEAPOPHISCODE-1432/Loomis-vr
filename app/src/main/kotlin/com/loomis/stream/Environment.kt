@@ -84,8 +84,19 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
     var roomDim = 0f
     /** Automatic safety breakthrough (0..1) from fast walking or wall proximity. */
     var safetyBreakthrough = 0f
-    val hasRealWorldLayer: Boolean get() = roomPano != null || camTarget != null || cameraTex != 0
+    val hasRealWorldLayer: Boolean get() = roomPano != null || camTarget != null || cameraTex != 0 || rawCamReady
     val effectiveImmersion: Float get() = ImmersionBlender.effectiveImmersion(immersion, safetyBreakthrough, wanted == CAMERA)
+    private val rawCamPainter = runCatching { Program(Shaders.SCREEN_V, Shaders.RAW_CAM_F) }
+        .onFailure { Log.e("Loomis", "raw camera painter", it) }.getOrNull()
+    private var rawCamReady = false
+    private var rawCamTex = 0
+    private var roomTrackedNow = false
+    private var rawUvOX = 0f
+    private var rawUvOY = 0f
+    private var rawUvXX = 1f
+    private var rawUvXY = 0f
+    private var rawUvYX = 0f
+    private var rawUvYY = 1f
     /** Optional Android context + SAF URI for user-picked custom 360° photo or video environments. */
     private var customContext: android.content.Context? = null
     @Volatile private var customUri: String = ""
@@ -201,7 +212,7 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
                 return
             }
             if (wanted == CAMERA) {
-                if (roomPano == null && camTarget == null && cameraTex == 0) return // waiting for the first frame
+                if (roomPano == null && camTarget == null && cameraTex == 0 && !rawCamReady) return // waiting for the first frame
                 stopVideo(shown)
                 shown = CAMERA
                 return
@@ -524,12 +535,34 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
     /** Room scanning was disabled; the camera image is head-locked again. */
     fun dropRoom() {
         roomPano = null
+        liveTexture = 0
+        rawCamReady = false
+        rawCamTex = 0
+        roomTrackedNow = false
+    }
+
+    /** Keeps live ARCore camera preview metadata synced even before SLAM tracking locks (prevents black startup screen). */
+    fun syncRoomCamera(room: Room) {
+        roomTrackedNow = room.active && room.tracked
+        if (room.active && room.rawCameraReady && room.texture != 0) {
+            rawCamTex = room.texture
+            rawUvOX = room.camUvOriginX
+            rawUvOY = room.camUvOriginY
+            rawUvXX = room.camUvXX
+            rawUvXY = room.camUvXY
+            rawUvYX = room.camUvYX
+            rawUvYY = room.camUvYY
+            rawCamReady = true
+        } else if (!room.active) {
+            rawCamReady = false
+            rawCamTex = 0
+        }
     }
 
     /** Paints what the camera sees into the surroundings; every place looked at stays in place at full resolution. */
     fun paintRoom(room: Room, motion: Float) {
-        // The room view isn't visible in a virtual environment; don't waste heat.
-        if (shown != CAMERA && wanted != CAMERA) return
+        // Keep updating room passthrough when Real World is active OR Immersion Dial blends in the real room.
+        if (shown != CAMERA && wanted != CAMERA && effectiveImmersion >= 0.995f) return
         val roomPainter = checkNotNull(roomPainter) { "no room painter" }
         val target = roomPano ?: Target(PANO_W, PANO_H, mipmaps = true, repeat = true).also {
             roomPano = it
@@ -577,7 +610,7 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
         }
         glDisable(GL_SCISSOR_TEST)
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
-        if (shown == CAMERA && roomFrames++ % 120 == 0) { // for glass blur and filling gaps
+        if ((shown == CAMERA || effectiveImmersion < 0.995f) && roomFrames++ % 120 == 0) { // for glass blur and filling gaps
             Gl.bind(0, target.tex)
             glGenerateMipmap(GL_TEXTURE_2D)
         }
@@ -859,23 +892,27 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
     fun draw(head: FloatArray, tan: FloatArray, viewProj: FloatArray, eye: FloatArray) {
         val realTex = roomPano?.tex ?: camTarget?.tex ?: cameraTex
         val envTex = if (shown == CUSTOM_VIDEO || shown >= VIDEO_BASE) videoPano?.tex ?: 0 else pano?.tex ?: 0
-        val hasReal = realTex != 0
+        val useRawAr = rawCamReady && rawCamTex != 0 && rawCamPainter != null && (!roomTrackedNow || roomPano == null)
+        val hasReal = realTex != 0 || useRawAr
         val effImm = effectiveImmersion
         val dimScale = ImmersionBlender.roomDimScale(roomDim, safetyBreakthrough)
-        val realShade = (if (shown == CAMERA) fade else 1f) * (1f - 0.8f * dimNow) * dimScale * brightness.coerceIn(0.25f, 1.4f)
+        val camFade = if (shown == CAMERA && !useRawAr) fade else 1f
+        val realShade = camFade * (1f - 0.8f * dimNow) * dimScale * brightness.coerceIn(0.25f, 1.4f)
         val blending = shown != CAMERA && envTex != 0 && hasReal && effImm < 0.995f
-        val showRealOnly = shown == CAMERA || (hasReal && effImm <= 0.005f)
+        val showRealOnly = shown == CAMERA || (hasReal && effImm <= 0.005f) || (wanted == CAMERA && useRawAr)
 
         glDisable(GL_BLEND)
-        sky.use()
-        glUniformMatrix4fv(sky["uHead"], 1, false, head, 0)
-        glUniform4fv(sky["uTan"], 1, tan, 0)
-        glUniform1f(sky["uBrightness"], 1f)
-        glUniform1f(sky["uYawOffset"], yawOffsetRad)
-        glUniform2f(sky["uCamTan"], CAM_TAN_X, CAM_TAN_Y)
-        glUniformMatrix4fv(sky["uCamRel"], 1, false, if (camHeadValid) camRel else IDENTITY, 0)
-
-        if (showRealOnly || blending) {
+        if ((showRealOnly || blending) && useRawAr) {
+            drawRawCamera(realShade)
+            glEnable(GL_BLEND)
+        } else if (showRealOnly || blending) {
+            sky.use()
+            glUniformMatrix4fv(sky["uHead"], 1, false, head, 0)
+            glUniform4fv(sky["uTan"], 1, tan, 0)
+            glUniform1f(sky["uBrightness"], 1f)
+            glUniform1f(sky["uYawOffset"], yawOffsetRad)
+            glUniform2f(sky["uCamTan"], CAM_TAN_X, CAM_TAN_Y)
+            glUniformMatrix4fv(sky["uCamRel"], 1, false, if (camHeadValid) camRel else IDENTITY, 0)
             Gl.bind(0, realTex)
             glUniform1i(sky["uEnv"], 0)
             glUniform1f(sky["uFade"], realShade)
@@ -884,8 +921,15 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
             glUniform1i(sky["uImmersionMask"], 0)
             drawQuad()
             glEnable(GL_BLEND)
-            if (roomPano != null && livePainter != null) drawLive(viewProj, eye, realShade)
+            if (roomPano != null && livePainter != null && liveTexture != 0) drawLive(viewProj, eye, realShade)
         } else {
+            sky.use()
+            glUniformMatrix4fv(sky["uHead"], 1, false, head, 0)
+            glUniform4fv(sky["uTan"], 1, tan, 0)
+            glUniform1f(sky["uBrightness"], 1f)
+            glUniform1f(sky["uYawOffset"], yawOffsetRad)
+            glUniform2f(sky["uCamTan"], CAM_TAN_X, CAM_TAN_Y)
+            glUniformMatrix4fv(sky["uCamRel"], 1, false, if (camHeadValid) camRel else IDENTITY, 0)
             Gl.bind(0, texture)
             glUniform1i(sky["uEnv"], 0)
             glUniform1f(sky["uFade"], shade)
@@ -900,6 +944,12 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
         if (blending && effImm > 0.005f) {
             glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
             sky.use()
+            glUniformMatrix4fv(sky["uHead"], 1, false, head, 0)
+            glUniform4fv(sky["uTan"], 1, tan, 0)
+            glUniform1f(sky["uBrightness"], 1f)
+            glUniform1f(sky["uYawOffset"], yawOffsetRad)
+            glUniform2f(sky["uCamTan"], CAM_TAN_X, CAM_TAN_Y)
+            glUniformMatrix4fv(sky["uCamRel"], 1, false, if (camHeadValid) camRel else IDENTITY, 0)
             Gl.bind(0, envTex)
             glUniform1i(sky["uEnv"], 0)
             glUniform1f(sky["uFade"], shade)
@@ -908,6 +958,18 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
             glUniform1i(sky["uImmersionMask"], 1)
             drawQuad()
         }
+    }
+
+    private fun drawRawCamera(camFade: Float) {
+        val painter = rawCamPainter ?: return
+        painter.use()
+        Gl.bind(0, rawCamTex, android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES)
+        glUniform1i(painter["uTex"], 0)
+        glUniform1f(painter["uFade"], camFade)
+        glUniform2f(painter["uUvOrigin"], rawUvOX, rawUvOY)
+        glUniform2f(painter["uUvX"], rawUvXX, rawUvXY)
+        glUniform2f(painter["uUvY"], rawUvYX, rawUvYY)
+        drawQuad()
     }
 
     private fun drawLive(viewProj: FloatArray, eye: FloatArray, liveFade: Float = shade) {

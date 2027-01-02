@@ -273,7 +273,24 @@ class Room(private val context: Context) {
     private var depthH = 0
     private var depthUploadBuf: ByteBuffer? = null
     private var depthFrameTick = 0
+    private var depthErrors = 0
+    @Volatile var depthError: String = ""
+        private set
     var depthReady = false
+        private set
+    var rawCameraReady = false
+        private set
+    var camUvOriginX = 0f
+        private set
+    var camUvOriginY = 0f
+        private set
+    var camUvXX = 1f
+        private set
+    var camUvXY = 0f
+        private set
+    var camUvYX = 0f
+        private set
+    var camUvYY = 1f
         private set
     var depthOriginX = 0f
         private set
@@ -391,17 +408,34 @@ class Room(private val context: Context) {
             }
             depthSupported = runCatching { s.isDepthModeSupported(Config.DepthMode.AUTOMATIC) }.getOrDefault(false)
             Log.i(TAG, "depth automatic supported=$depthSupported")
-            s.configure(
-                Config(s).apply {
-                    updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
-                    planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
-                    lightEstimationMode = Config.LightEstimationMode.AMBIENT_INTENSITY
-                    depthMode = if (depthSupported) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
-                    // FIXED focus avoids lens focus hunting that shifts focal length and degrades live SLAM tracking.
-                    focusMode = Config.FocusMode.FIXED
-                },
-            )
-            depthModeActive = depthSupported
+            // Start with Depth disabled so ARCore live camera opens reliably on all devices; Room settings enables it opt-in.
+            val configured = runCatching {
+                s.configure(
+                    Config(s).apply {
+                        updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+                        planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
+                        lightEstimationMode = Config.LightEstimationMode.AMBIENT_INTENSITY
+                        depthMode = Config.DepthMode.DISABLED
+                        // FIXED focus avoids lens focus hunting that shifts focal length and degrades live SLAM tracking.
+                        focusMode = Config.FocusMode.FIXED
+                    },
+                )
+            }.isSuccess
+            if (!configured) {
+                Log.w(TAG, "ARCore config with ambient light/FIXED focus failed, falling back to safe defaults")
+                s.configure(
+                    Config(s).apply {
+                        updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+                        planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
+                        lightEstimationMode = Config.LightEstimationMode.DISABLED
+                        depthMode = Config.DepthMode.DISABLED
+                        focusMode = Config.FocusMode.AUTO
+                    },
+                )
+            }
+            depthModeActive = false
+            depthError = ""
+            depthErrors = 0
             session = s
             true
         }
@@ -442,6 +476,7 @@ class Room(private val context: Context) {
         statEyePrev = false
         statEyeSum = 0f; statEyeMax = 0f; statEyeN = 0
         depthReady = false
+        rawCameraReady = false
         lightValid = false
         prevEyeValid = false
         headSpeedMps = 0f
@@ -461,19 +496,20 @@ class Room(private val context: Context) {
     /** Turns ARCore automatic depth on/off when supported (honors user setting & thermal guard). */
     fun setDepthEnabled(on: Boolean) {
         val s = session ?: return
-        val want = on && depthSupported
+        val want = on && depthSupported && depthErrors < 5
         if (want == depthModeActive) return
         runCatching {
             s.configure(s.config.apply {
                 depthMode = if (want) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
             })
             depthModeActive = want
-            if (!want) depthReady = false
+            if (!want) depthReady = false else depthError = ""
             Log.i(TAG, "depth mode ${if (want) "on" else "off"}")
         }.onFailure {
             Log.w(TAG, "depth mode config", it)
             depthModeActive = false
             depthReady = false
+            depthError = "Depth unavailable"
         }
     }
 
@@ -502,30 +538,36 @@ class Room(private val context: Context) {
         return best
     }
 
-    /** Uploads ARCore DEPTH16 (downsampled 2x to GL_RG8) on the GL thread every 2nd ARCore frame. */
+    /** Uploads ARCore DEPTH16 (downsampled 4x to GL_RG8) on the GL thread every 4th ARCore frame. */
     private fun updateDepth(f: Frame) {
         if (!depthModeActive || !depthSupported) {
             depthReady = false
             return
         }
-        if (depthFrameTick++ % 2 != 0 && depthReady) return
+        if (depthFrameTick++ % 4 != 0 && depthReady) return
         val img = try { f.acquireDepthImage16Bits() } catch (_: Exception) { return }
         try {
             val plane = img.planes[0]
             val src = plane.buffer
+            val srcLimit = src.limit()
             val rowStride = plane.rowStride
             val pixelStride = plane.pixelStride
-            val outW = (img.width / 2).coerceAtLeast(1)
-            val outH = (img.height / 2).coerceAtLeast(1)
+            val outW = (img.width / 4).coerceAtLeast(1)
+            val outH = (img.height / 4).coerceAtLeast(1)
             val need = outW * outH * 2
             val dst = depthUploadBuf?.takeIf { it.capacity() >= need }
                 ?: ByteBuffer.allocateDirect(need).also { depthUploadBuf = it }
             dst.clear()
             for (y in 0 until outH) {
-                val sy = y * 2
+                val sy = y * 4
                 val rowOff = sy * rowStride
                 for (x in 0 until outW) {
-                    val off = rowOff + (x * 2) * pixelStride
+                    val off = rowOff + (x * 4) * pixelStride
+                    if (off + 1 >= srcLimit) {
+                        dst.put(0.toByte())
+                        dst.put(0.toByte())
+                        continue
+                    }
                     val lo = src.get(off).toInt() and 0xFF
                     val hi = src.get(off + 1).toInt() and 0xFF
                     val mm = (lo or (hi shl 8)) and 0x1FFF
@@ -547,24 +589,31 @@ class Room(private val context: Context) {
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, depthTexture)
             }
             GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
-            if (depthW != outW || depthH != outH) {
-                GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RG8, outW, outH, 0, GLES30.GL_RG, GLES30.GL_UNSIGNED_BYTE, dst)
-                depthW = outW
-                depthH = outH
-            } else {
-                GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, outW, outH, GLES30.GL_RG, GLES30.GL_UNSIGNED_BYTE, dst)
+            try {
+                if (depthW != outW || depthH != outH) {
+                    GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RG8, outW, outH, 0, GLES30.GL_RG, GLES30.GL_UNSIGNED_BYTE, dst)
+                    depthW = outW
+                    depthH = outH
+                } else {
+                    GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, outW, outH, GLES30.GL_RG, GLES30.GL_UNSIGNED_BYTE, dst)
+                }
+            } finally {
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
             }
-            // Compute exact linear UV map from per-eye VIEW_NORMALIZED to depth TEXTURE_NORMALIZED.
-            f.transformCoordinates2d(Coordinates2d.VIEW_NORMALIZED, uvIn, Coordinates2d.TEXTURE_NORMALIZED, uvOut)
-            depthOriginX = uvOut[0]
-            depthOriginY = uvOut[1]
-            depthXX = uvOut[2] - uvOut[0]
-            depthXY = uvOut[3] - uvOut[1]
-            depthYX = uvOut[4] - uvOut[0]
-            depthYY = uvOut[5] - uvOut[1]
+            depthOriginX = camUvOriginX
+            depthOriginY = camUvOriginY
+            depthXX = camUvXX
+            depthXY = camUvXY
+            depthYX = camUvYX
+            depthYY = camUvYY
+            depthErrors = 0
             depthReady = true
-        } catch (_: Exception) {
-            // Keep last valid depth frame if a single read races.
+        } catch (e: Exception) {
+            Log.w(TAG, "depth read error (${depthErrors + 1})", e)
+            if (++depthErrors >= 5) {
+                depthError = "Depth paused after errors"
+                setDepthEnabled(false)
+            }
         } finally {
             runCatching { img.close() }
         }
@@ -803,6 +852,16 @@ class Room(private val context: Context) {
         if (f.timestamp == 0L || f.timestamp == stamp) return false
         stamp = f.timestamp
         newFrame = true
+        runCatching {
+            f.transformCoordinates2d(Coordinates2d.VIEW_NORMALIZED, uvIn, Coordinates2d.TEXTURE_NORMALIZED, uvOut)
+            camUvOriginX = uvOut[0]
+            camUvOriginY = uvOut[1]
+            camUvXX = uvOut[2] - uvOut[0]
+            camUvXY = uvOut[3] - uvOut[1]
+            camUvYX = uvOut[4] - uvOut[0]
+            camUvYY = uvOut[5] - uvOut[1]
+            rawCameraReady = texture != 0
+        }
         // Check clock alignment with a rolling recovery window instead of permanently latching false after startup lag.
         val lagMs = (android.os.SystemClock.elapsedRealtimeNanos() - f.timestamp) / 1_000_000
         if (lagMs in 0..500) {

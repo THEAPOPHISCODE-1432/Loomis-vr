@@ -114,9 +114,9 @@ jobs:
             gh release upload "$TAG" "out/$APK_NAME" "out/$WIN_NAME" -R "$REPO" --clobber
             gh release edit "$TAG" -R "$REPO" --title "$TITLE" --notes-file out/notes.md
           else
+            # Omit --target on tag pushes so GitHub does not require workflows=write for a different commit tree.
             gh release create "$TAG" "out/$APK_NAME" "out/$WIN_NAME" \
               -R "$REPO" \
-              --target "$HEAD_SHA" \
               --title "$TITLE" \
               --notes-file out/notes.md
           fi

@@ -1559,13 +1559,14 @@ class Scene(
                 }
                 val depthSuffix = when {
                     !room.active -> " (AR off)"
+                    room.depthError.isNotEmpty() -> " (${room.depthError})"
                     !room.depthSupported -> " (unsupported)"
                     room.depthReady -> " (live)"
                     else -> ""
                 }
                 toggle("Depth occlusion$depthSuffix", prefs.realWorldOcclusion) {
                     prefs.realWorldOcclusion = it
-                    room.setDepthEnabled(it && thermal.level <= ThermalGuard.Level.WARM)
+                    room.setDepthEnabled(it && room.tracked && thermal.level <= ThermalGuard.Level.WARM)
                 }
                 toggle("Light matching${if (room.active && room.lightValid) " (live)" else ""}", prefs.realWorldLightMatch) {
                     prefs.realWorldLightMatch = it
@@ -2744,7 +2745,7 @@ class Scene(
         } else {
             planesWanted = want
         }
-        room.setDepthEnabled(prefs.realWorldOcclusion && thermal.level <= ThermalGuard.Level.WARM)
+        room.setDepthEnabled(prefs.realWorldOcclusion && room.tracked && thermal.level <= ThermalGuard.Level.WARM)
     }
 
     private val scanDoneMessage get() = if (room.walls.isEmpty()) "No surfaces found. You can rescan from Settings" else "Room saved. Grab a window by its bar to push it away"

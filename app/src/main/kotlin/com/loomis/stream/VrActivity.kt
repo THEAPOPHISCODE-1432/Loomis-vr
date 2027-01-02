@@ -790,7 +790,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             // Plain real-world camera: copy the new GPU preview frame into the camera texture (no work if none arrived).
             s.environment.blitCamera(rotation)
             // Only when the GPU preview isn't running: upload the bitmap from the simple fallback pipeline.
-            if (prefs.environment == Environment.CAMERA && !camera.previewActive) synchronized(camera.lock) { camera.frame?.let(s.environment::uploadCamera) }
+            if ((prefs.environment == Environment.CAMERA || prefs.envImmersionPct < 100) && !camera.previewActive) {
+                synchronized(camera.lock) { camera.frame?.let(s.environment::uploadCamera) }
+            }
         }
         // Once per frame: where the camera picture is drawn for this head pose (timewarp with a smoothly gliding edge).
         s.environment.cameraWarp(headM)
@@ -801,6 +803,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         camera.handsPaused = s.lookTyping
         try {
             if (room.update(headM, rotation, width, height)) s.environment.paintRoom(room, if (room.fresh) motion else 99f)
+            s.environment.syncRoomCamera(room)
             // Hand tracking doesn't depend on positional tracking: it runs on every new camera frame even when tracking is lost.
             if (room.newFrame) {
                 // Lens intrinsics arrive with the first tracked pose; until then hand position can't be computed.

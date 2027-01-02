@@ -85,10 +85,10 @@ class Prefs(context: Context) {
     /** Spatial room visualizer mode: 0=Auto, 1=Off, 2=Planes, 3=Wireframe. */
     var roomVisualizer by int("roomVisualizer", 0, 0..RoomVisualizerMode.entries.lastIndex)
 
-    /** Vision Pro–style real-world spatial controls (hardware-honest defaults). */
+    /** Vision Pro–style real-world spatial controls (hardware-honest defaults; Depth is opt-in to protect live camera). */
     var envImmersionPct by int("envImmersionPct", 100, 0..100)
     var roomDimPct by int("roomDimPct", 0, 0..85)
-    var realWorldOcclusion by bool("realWorldOcclusion", true)
+    var realWorldOcclusion by bool("realWorldOcclusion", false)
     var realWorldLightMatch by bool("realWorldLightMatch", true)
     var safetyBreakthrough by bool("safetyBreakthrough", true)
     var surfaceSnapPreview by bool("surfaceSnapPreview", true)

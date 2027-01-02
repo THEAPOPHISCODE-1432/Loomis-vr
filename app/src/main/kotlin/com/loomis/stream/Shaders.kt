@@ -99,6 +99,19 @@ void main(){
   o = vec4(texture(uTex,vT).rgb*uFade, e.x*e.y);
 }"""
 
+    /** Raw live ARCore camera preview drawn head-locked using ARCore VIEW_NORMALIZED -> TEXTURE_NORMALIZED UV basis. */
+    const val RAW_CAM_F = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+in vec2 vP; out vec4 o;
+uniform samplerExternalOES uTex; uniform float uFade;
+uniform vec2 uUvOrigin; uniform vec2 uUvX; uniform vec2 uUvY;
+void main(){
+  vec2 vn = vec2(vP.x * 0.5 + 0.5, 0.5 - vP.y * 0.5);
+  vec2 uv = clamp(uUvOrigin + uUvX * vn.x + uUvY * vn.y, 0.0, 1.0);
+  o = vec4(texture(uTex, uv).rgb * uFade, 1.0);
+}"""
+
     /** Small copy of the camera texture for hand tracking; rotated 180 degrees if needed. */
     const val HAND_F = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
