@@ -14,3 +14,5 @@ keystore.properties
 
 # Large media: publish as a release asset or video link instead
 *.mp4
+# Preloaded AI weights are downloaded by CI at build time (too large for git)
+app/src/main/assets/models/*.gguf

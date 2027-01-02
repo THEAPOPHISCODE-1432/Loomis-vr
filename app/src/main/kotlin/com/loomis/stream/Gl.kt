@@ -75,6 +75,7 @@ object Gl {
     fun texture(mipmaps: Boolean = false, repeat: Boolean = false): Int {
         val ids = IntArray(1)
         glGenTextures(1, ids, 0)
+        glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D, ids[0])
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, if (mipmaps) GL_LINEAR_MIPMAP_LINEAR else GL_LINEAR)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
@@ -93,6 +94,7 @@ object Gl {
     fun externalTexture(): Int {
         val ids = IntArray(1)
         glGenTextures(1, ids, 0)
+        glActiveTexture(GL_TEXTURE0)
         glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, ids[0])
         for (p in intArrayOf(GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER))
             glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, p, GL_LINEAR)

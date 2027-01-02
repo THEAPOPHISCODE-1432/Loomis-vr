@@ -18,7 +18,7 @@ class Tex(val id: Int, val width: Int, val height: Int)
 enum class Glyph {
     APPS, ENVIRONMENT, SETTINGS, EXIT, CLOSE, BACK, ROTATE, MINUS, PLUS, NEAR, FAR, CORNER,
     CINEMA, ARRANGE, RECENTER, IMMERSE, SCREEN, KEYBOARD, SHIFT, DELETE, MIC, EMOJI,
-    TUNE, MOUSE, TRACKPAD, SNIPPET, GRID, CUBE,
+    TUNE, MOUSE, TRACKPAD, SNIPPET, GRID, CUBE, SPARKLE,
 }
 
 /** Renders text and icons into textures; the same text is never rendered twice. */
@@ -198,6 +198,15 @@ class TextPainter(context: Context) {
                 c.drawLine(48f, 48f, 48f, 82f, line)
                 c.drawLine(48f, 48f, 80f, 32f, line)
                 c.drawLine(48f, 48f, 16f, 32f, line)
+            }
+            Glyph.SPARKLE -> {
+                // Calm geometric prompt/node glyph matching Loomis optical line icons (replaces sparkle star).
+                c.drawCircle(48f, 48f, 26f, line)
+                c.drawCircle(48f, 48f, 7f, fill)
+                c.drawLine(48f, 12f, 48f, 20f, line)
+                c.drawLine(48f, 76f, 48f, 84f, line)
+                c.drawLine(12f, 48f, 20f, 48f, line)
+                c.drawLine(76f, 48f, 84f, 48f, line)
             }
         }
         upload(bitmap)

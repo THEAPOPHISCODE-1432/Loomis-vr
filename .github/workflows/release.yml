@@ -1,0 +1,122 @@
+name: Publish Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        description: "Green CI run ID to pull APK and Windows artifacts from"
+        required: true
+        type: string
+      tag:
+        description: "Release tag (e.g. v1.4-vision-pro.1)"
+        required: true
+        type: string
+      title:
+        description: "Release title (e.g. Loomis VR v1.4-vision-pro.1)"
+        required: true
+        type: string
+      asset_prefix:
+        description: "Asset version label (e.g. 1.4-vision-pro)"
+        required: true
+        type: string
+      notes:
+        description: "Short release highlights"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    name: Package & publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch CI artifacts and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RUN_ID: ${{ inputs.ci_run_id }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_PREFIX: ${{ inputs.asset_prefix }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          TITLE="${INPUT_TITLE:-Loomis VR $TAG}"
+          PREFIX="${INPUT_PREFIX:-${TAG#v}}"
+          PREFIX="${PREFIX%.1}"
+          NOTES="${INPUT_NOTES:-}"
+          CI_RUN_ID="${INPUT_RUN_ID:-}"
+
+          if [ -z "$CI_RUN_ID" ] && [ "$EVENT_NAME" = "push" ]; then
+            REF_JSON=$(gh api "repos/$REPO/git/ref/tags/$TAG")
+            OBJ_TYPE=$(echo "$REF_JSON" | jq -r '.object.type')
+            OBJ_SHA=$(echo "$REF_JSON" | jq -r '.object.sha')
+            if [ "$OBJ_TYPE" = "tag" ]; then
+              TAG_MSG=$(gh api "repos/$REPO/git/tags/$OBJ_SHA" | jq -r '.message')
+              CI_RUN_ID=$(echo "$TAG_MSG" | sed -n 's/.*ci_run=\([0-9][0-9]*\).*/\1/p' | head -n1 || true)
+              if [ -z "$NOTES" ]; then
+                NOTES=$(echo "$TAG_MSG" | grep -v '^ci_run=' | sed '/^$/d' || true)
+              fi
+            fi
+          fi
+
+          if [ -z "$CI_RUN_ID" ]; then
+            CI_RUN_ID=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=feat/hybrid-ai&status=success&per_page=1" --jq '.workflow_runs[0].id')
+          fi
+
+          echo "Using CI_RUN_ID=$CI_RUN_ID for TAG=$TAG PREFIX=$PREFIX"
+          META=$(gh api "repos/$REPO/actions/runs/$CI_RUN_ID")
+          CONCLUSION=$(echo "$META" | jq -r '.conclusion')
+          HEAD_SHA=$(echo "$META" | jq -r '.head_sha')
+          test "$CONCLUSION" = "success"
+
+          mkdir -p out/apk out/win
+          gh run download "$CI_RUN_ID" -R "$REPO" -n loomis-debug-apk -D out/apk
+          gh run download "$CI_RUN_ID" -R "$REPO" -n loomis-stream-ci-exe -D out/win
+
+          APK_SRC=$(find out/apk -name '*.apk' -print -quit)
+          WIN_SRC=$(find out/win -name '*.exe' -print -quit)
+          APK_NAME="Loomis-${PREFIX}-debug.apk"
+          WIN_NAME="LoomisStream-${PREFIX}-ci.exe"
+          cp "$APK_SRC" "out/$APK_NAME"
+          cp "$WIN_SRC" "out/$WIN_NAME"
+
+          APK_SIZE=$(stat -c%s "out/$APK_NAME")
+          WIN_SIZE=$(stat -c%s "out/$WIN_NAME")
+          APK_SHA=$(sha256sum "out/$APK_NAME" | awk '{print $1}')
+          WIN_SHA=$(sha256sum "out/$WIN_NAME" | awk '{print $1}')
+
+          {
+            echo "## Loomis VR ${TAG}"
+            echo ""
+            if [ -n "$NOTES" ]; then
+              echo "$NOTES"
+              echo ""
+            fi
+            echo "Built from commit \`$HEAD_SHA\` (CI run \`$CI_RUN_ID\`)."
+            echo ""
+            echo "### Assets & SHA-256"
+            echo "- \`$APK_NAME\` ($APK_SIZE bytes): \`$APK_SHA\`"
+            echo "- \`$WIN_NAME\` ($WIN_SIZE bytes): \`$WIN_SHA\`"
+          } > out/notes.md
+
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "out/$APK_NAME" "out/$WIN_NAME" -R "$REPO" --clobber
+            gh release edit "$TAG" -R "$REPO" --title "$TITLE" --notes-file out/notes.md
+          else
+            # Omit --target on tag pushes so GitHub does not require workflows=write for a different commit tree.
+            gh release create "$TAG" "out/$APK_NAME" "out/$WIN_NAME" \
+              -R "$REPO" \
+              --title "$TITLE" \
+              --notes-file out/notes.md
+          fi

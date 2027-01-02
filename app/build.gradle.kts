@@ -21,6 +21,17 @@ android {
         versionName = "1.1"
         // x86_64 is for emulator testing only; the release build ships just the phone ABI.
         ndk { abiFilters += listOf("arm64-v8a") }
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++17", "-O3", "-fexceptions", "-frtti")
+                arguments += listOf("-DANDROID_STL=c++_shared")
+            }
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
     }
     signingConfigs {
         if (keystore != null) create("release") {
@@ -43,8 +54,8 @@ android {
         }
     }
     buildFeatures { aidl = true; buildConfig = true }
-    // "mp4": the bundled 360° videos are read straight from the APK by the video player (no copy or unpacking).
-    androidResources { noCompress += listOf("task", "mp4") }
+    // "mp4" and "gguf": bundled videos and preloaded local AI models are stored uncompressed for direct reading.
+    androidResources { noCompress += listOf("task", "mp4", "gguf") }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -66,5 +77,8 @@ dependencies {
     implementation("com.google.ar:core:1.58.0")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    // On-device AI Vision (offline OCR & object/scene labeling — zero cloud uploads).
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("com.google.mlkit:image-labeling:17.0.9")
     testImplementation("junit:junit:4.13.2")
 }

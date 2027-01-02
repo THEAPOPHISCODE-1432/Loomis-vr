@@ -14,55 +14,88 @@ class PinchDetector(private val sink: Sink) {
         fun onHandLost()
     }
 
+    private val lock = Any()
     private var seen = false
     private var down = false
     private var closedFrames = 0
     private var openFrames = 0
     private var missing = 0
-    private var closeThresh = CLOSE
-    private var openThresh = OPEN
+    @Volatile private var closeThresh = CLOSE
+    @Volatile private var openThresh = OPEN
+    @Volatile private var lostOpenFrames = 6
+    @Volatile private var lostPinchedFrames = 12
 
-    fun setThresholds(close: Float, open: Float) {
-        closeThresh = close.coerceIn(0.20f, 0.48f)
-        openThresh = open.coerceIn(closeThresh + 0.06f, 0.68f)
+    fun setThresholds(close: Float, open: Float) = synchronized(lock) {
+        val c = close.coerceIn(0.20f, 0.48f)
+        closeThresh = c
+        openThresh = open.coerceIn(c + 0.06f, 0.68f)
     }
+
+    fun setRecoveryFrames(openFrames: Int = 6, pinchedFrames: Int = 12) = synchronized(lock) {
+        val lo = openFrames.coerceIn(3, 24)
+        lostOpenFrames = lo
+        lostPinchedFrames = pinchedFrames.coerceIn(lo, 30)
+    }
+
+    /** 0 when tracking cleanly, approaching 1 right before tracking-loss timeout resets the hand. */
+    val lossProgress: Float
+        get() = synchronized(lock) {
+            val limit = if (down) lostPinchedFrames else lostOpenFrames
+            (missing.toFloat() / limit.coerceAtLeast(1)).coerceIn(0f, 1f)
+        }
 
     /** [gap]: thumb-to-index fingertip distance / palm size, measured in 3D. */
     fun update(tips: FloatArray, gap: Float, depth: Float, palm: Float = 0f) {
-        missing = 0
-        seen = true
-        sink.onHand(tips, ((FAR - gap) / (FAR - closeThresh)).coerceIn(0f, 1f), depth, palm)
-        if (!down) {
-            closedFrames = if (gap < closeThresh) closedFrames + 1 else 0
-            if (closedFrames >= 2) {
-                down = true
-                openFrames = 0
-                sink.onPinchDown()
+        val close: Float
+        val open: Float
+        var fireDown = false
+        var fireUp = false
+        synchronized(lock) {
+            close = closeThresh
+            open = openThresh
+            missing = 0
+            seen = true
+            if (!down) {
+                closedFrames = if (gap < close) closedFrames + 1 else 0
+                if (closedFrames >= 2) {
+                    down = true
+                    openFrames = 0
+                    fireDown = true
+                }
+            } else {
+                openFrames = if (gap > open) openFrames + 1 else 0
+                if (openFrames >= 2) {
+                    closedFrames = 0
+                    down = false
+                    fireUp = true
+                }
             }
-        } else {
-            openFrames = if (gap > openThresh) openFrames + 1 else 0
-            if (openFrames >= 2) release()
         }
+        sink.onHand(tips, ((FAR - gap) / (FAR - close)).coerceIn(0f, 1f), depth, palm)
+        if (fireDown) sink.onPinchDown()
+        if (fireUp) sink.onPinchUp()
     }
 
     /** The hand left the image; a few frames of tolerance are allowed. */
     fun lost() {
-        // The hand often vanishes for a few frames while pinched; don't release mid-drag.
-        if (seen && ++missing >= if (down) 12 else 6) reset()
+        val shouldReset = synchronized(lock) {
+            seen && ++missing >= if (down) lostPinchedFrames else lostOpenFrames
+        }
+        if (shouldReset) reset()
     }
 
     fun reset() {
-        release()
-        if (seen) sink.onHandLost()
-        seen = false
-    }
-
-    private fun release() {
-        closedFrames = 0
-        if (down) {
+        val fireUp: Boolean
+        val fireLost: Boolean
+        synchronized(lock) {
+            closedFrames = 0
+            fireUp = down
             down = false
-            sink.onPinchUp()
+            fireLost = seen
+            seen = false
         }
+        if (fireUp) sink.onPinchUp()
+        if (fireLost) sink.onHandLost()
     }
 
     private companion object {

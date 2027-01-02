@@ -1,5 +1,8 @@
 package com.loomis.stream
 
+import com.loomis.stream.config.BorderStyle
+import com.loomis.stream.config.WindowAnchorMode
+
 /**
  * A window floating in the room. It owns an external texture and the placement state;
  * app windows and the PC screen window differ only in where the texture comes from and what touches do.
@@ -19,6 +22,10 @@ abstract class Window3D {
     var opacity = 1f
     /** Cylindrical curvature factor (0 = flat, 1 = curved wrap ~60 deg). */
     var curve = 0f
+    /** Window anchor comfort behavior: world-locked (default), follow-head, or head-relative HUD. */
+    var anchorMode = WindowAnchorMode.WORLD_LOCKED
+    /** Border styling rendered along the outer window frame. */
+    var borderStyle = BorderStyle.SUBTLE
     /** True once the window has been placed in the room: recentering, room scanning and closing other windows never move it. */
     var pinned = false
     /** Distance when placed (meters). */

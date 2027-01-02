@@ -1,17 +1,21 @@
 package com.loomis.stream
 
 import android.content.Context
+import android.opengl.GLES30
 import android.opengl.Matrix
 import android.util.Log
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.CameraConfig
 import com.google.ar.core.CameraConfigFilter
 import com.google.ar.core.Config
+import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
+import com.google.ar.core.LightEstimate
 import com.google.ar.core.Plane
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
 import java.io.File
+import java.nio.ByteBuffer
 import java.nio.FloatBuffer
 import kotlin.math.PI
 import kotlin.math.abs
@@ -38,7 +42,8 @@ class Room(private val context: Context) {
 
     class WallHit(val distance: Float, val normal: FloatArray, val vertical: Boolean)
 
-    private var session: Session? = null
+    @Volatile private var session: Session? = null
+    private val sessionLock = Any()
     @Volatile private var running = false
     val active get() = running
 
@@ -147,9 +152,16 @@ class Room(private val context: Context) {
         return parts.joinToString(" · ")
     }
 
+    /** Human-readable live ARCore tracking issue (empty when tracking is healthy). */
+    var trackingIssue: String = ""
+        private set
+    val isFindingPlanes get() = findingPlanes
+    val livePlaneCount get() = walls.size
+
     /** The one thing to do next while scanning. */
     fun hint(): String {
-        if (!tracked) return "Move the phone slowly side to side"
+        if (!tracked) return trackingIssue.ifEmpty { "Move the phone slowly side to side" }
+        if (trackingIssue.isNotEmpty()) return trackingIssue
         if (java.lang.Long.bitCount(lookMask and DOWN_MASK) < 6 || !floorFound) return "Tilt down and sweep slowly across the floor"
         if (java.lang.Long.bitCount(lookMask and UP_MASK) < 8) return "Tilt up and sweep slowly across the ceiling"
         if (Integer.bitCount(wallSectors) < 12) {
@@ -172,25 +184,38 @@ class Room(private val context: Context) {
         return "All areas scanned"
     }
 
-    /** Geometry-only surface types for live surfaces: floor well below the head, ceiling above it, the rest raised. */
+    /** Geometry-only surface types for live surfaces: works whether standing, seated, or tilting toward the floor. */
     private fun classify(list: List<Wall>) {
         var wallMask = 0
         var floor = false
         var ceil = false
         var raised = false
         val hy = position[1]
+        val baseEye = minOf(0f, hy)
         for (w in list) {
             val cx = w.matrix[12]; val cy = w.matrix[13]; val cz = w.matrix[14]
             val a = Geometry.area(w.polygon)
             if (w.vertical) {
-                if (a < 0.2f) continue
+                if (a < 0.12f) continue
+                // Mark centroid AND every polygon vertex so wide walls fill all heading sectors they actually span.
                 wallMask = wallMask or (1 shl sectorOf(cx - position[0], cz - position[2]))
+                val m = w.matrix
+                val poly = w.polygon
+                var i = 0
+                while (i + 1 < poly.size) {
+                    val u = poly[i]
+                    val v = poly[i + 1]
+                    val wx = m[0] * u + m[8] * v + m[12]
+                    val wz = m[2] * u + m[10] * v + m[14]
+                    wallMask = wallMask or (1 shl sectorOf(wx - position[0], wz - position[2]))
+                    i += 2
+                }
             } else {
-                if (a < 0.3f) continue
+                if (a < 0.08f) continue
                 when {
-                    cy < hy - 1.0f -> floor = true
-                    cy > hy + 0.45f -> ceil = true
-                    cy < hy - 0.2f && a >= 0.08f -> raised = true
+                    w.matrix[5] > 0.7f && cy < baseEye - 0.55f && a >= 0.25f -> floor = true
+                    w.matrix[5] < -0.7f && cy > maxOf(0f, hy) + 0.40f && a >= 0.25f -> ceil = true
+                    w.matrix[5] > 0.7f && cy < hy - 0.15f -> raised = true
                 }
             }
         }
@@ -210,6 +235,7 @@ class Room(private val context: Context) {
         ceilingFound = false
         raisedFound = false
         cloud.clear()
+        cloudRenderCount = -1
         liveCloud.clear()
         savedIndex = null
         locked = null
@@ -238,6 +264,72 @@ class Room(private val context: Context) {
     private var frameTimeOk = false
     /** Latency of the latest frame (ms). */
     var lag = 0L
+
+    // Real-world Depth API (opt-in, hardware-honest: enabled only when ARCore reports AUTOMATIC support).
+    @Volatile var depthSupported = false
+        private set
+    private var depthModeActive = false
+    var depthTexture = 0
+        private set
+    private var depthW = 0
+    private var depthH = 0
+    private var depthUploadBuf: ByteBuffer? = null
+    private var depthFrameTick = 0
+    private var depthErrors = 0
+    @Volatile var depthError: String = ""
+        private set
+    var depthReady = false
+        private set
+    var rawCameraReady = false
+        private set
+    var camUvOriginX = 0f
+        private set
+    var camUvOriginY = 0f
+        private set
+    var camUvXX = 1f
+        private set
+    var camUvXY = 0f
+        private set
+    var camUvYX = 0f
+        private set
+    var camUvYY = 1f
+        private set
+    var depthOriginX = 0f
+        private set
+    var depthOriginY = 0f
+        private set
+    var depthXX = 1f
+        private set
+    var depthXY = 0f
+        private set
+    var depthYX = 0f
+        private set
+    var depthYY = 1f
+        private set
+    private val uvIn = floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f)
+    private val uvOut = FloatArray(6)
+
+    // Real-world Light Estimation (AMBIENT_INTENSITY).
+    var lightValid = false
+        private set
+    var lightIntensity = 0.55f
+        private set
+    var lightColorR = 1f
+        private set
+    var lightColorG = 1f
+        private set
+    var lightColorB = 1f
+        private set
+    private val lightColorTmp = FloatArray(4)
+
+    // Linear head speed (m/s) for obstacle/walk safety breakthrough.
+    var headSpeedMps = 0f
+        private set
+    private var prevEyeValid = false
+    private var prevEyeX = 0f
+    private var prevEyeY = 0f
+    private var prevEyeZ = 0f
+    private var prevEyeTimeNs = 0L
         private set
     /** Frame is fresh and tracking healthy: can be painted into the room and used for yaw correction. */
     var fresh = false
@@ -259,7 +351,8 @@ class Room(private val context: Context) {
             if (!running) return 0L
             val now = android.os.SystemClock.uptimeMillis()
             val noFrames = now - lastFrameAt
-            val lost = if (lastTrackedAt == 0L) 0L else now - lastTrackedAt - 1500L
+            // Give ARCore generous time (4.5s + STALL_MS) to recover from blank walls / motion blur before restarting.
+            val lost = if (lastTrackedAt == 0L) 0L else (now - lastTrackedAt - 4500L).coerceAtLeast(0L)
             return maxOf(noFrames, lost)
         }
     private var frames = 0
@@ -309,20 +402,42 @@ class Room(private val context: Context) {
             // Small CPU image for hand tracking, the widest and sharpest texture for the real world.
             Log.i(TAG, "configs: " + configs.joinToString { "${it.textureSize}/${it.imageSize}/${it.fpsRange}" })
             configs.minWithOrNull(
-                compareBy<CameraConfig>({ abs(it.textureSize.width * 3 - it.textureSize.height * 4) > 8 }, { it.textureSize.height < 1000 }, { abs(it.imageSize.height - 480) })
+                compareBy<CameraConfig>({ abs(it.textureSize.width * 3 - it.textureSize.height * 4) > 8 }, { it.textureSize.height < 720 }, { abs(it.imageSize.height - 480) })
                     .thenByDescending { it.textureSize.width },
             )?.let {
                 s.cameraConfig = it
                 Log.i(TAG, "camera: texture=${it.textureSize} image=${it.imageSize}")
             }
-            s.configure(
-                Config(s).apply {
-                    updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
-                    planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
-                    lightEstimationMode = Config.LightEstimationMode.DISABLED
-                    focusMode = Config.FocusMode.AUTO
-                },
-            )
+            depthSupported = runCatching { s.isDepthModeSupported(Config.DepthMode.AUTOMATIC) }.getOrDefault(false)
+            Log.i(TAG, "depth automatic supported=$depthSupported")
+            // Start with Depth disabled so ARCore live camera opens reliably on all devices; Room settings enables it opt-in.
+            val configured = runCatching {
+                s.configure(
+                    Config(s).apply {
+                        updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+                        planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
+                        lightEstimationMode = Config.LightEstimationMode.AMBIENT_INTENSITY
+                        depthMode = Config.DepthMode.DISABLED
+                        // FIXED focus avoids lens focus hunting that shifts focal length and degrades live SLAM tracking.
+                        focusMode = Config.FocusMode.FIXED
+                    },
+                )
+            }.isSuccess
+            if (!configured) {
+                Log.w(TAG, "ARCore config with ambient light/FIXED focus failed, falling back to safe defaults")
+                s.configure(
+                    Config(s).apply {
+                        updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+                        planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
+                        lightEstimationMode = Config.LightEstimationMode.DISABLED
+                        depthMode = Config.DepthMode.DISABLED
+                        focusMode = Config.FocusMode.AUTO
+                    },
+                )
+            }
+            depthModeActive = false
+            depthError = ""
+            depthErrors = 0
             session = s
             true
         }
@@ -331,10 +446,10 @@ class Room(private val context: Context) {
         false
     }
 
-    fun resume(): Boolean {
-        val s = session ?: return false
-        if (running) return true
-        return try {
+    fun resume(): Boolean = synchronized(sessionLock) {
+        val s = session ?: return@synchronized false
+        if (running) return@synchronized true
+        return@synchronized try {
             s.resume()
             running = true
             lastFrameAt = android.os.SystemClock.uptimeMillis()
@@ -347,9 +462,9 @@ class Room(private val context: Context) {
         }
     }
 
-    /** Called after rendering has stopped. */
-    fun pause() {
-        if (!running) return
+    /** Called after rendering has stopped (or serialized with update/resume on the GL thread). */
+    fun pause() = synchronized(sessionLock) {
+        if (!running) return@synchronized
         running = false
         tracked = false
         frame = null
@@ -362,10 +477,175 @@ class Room(private val context: Context) {
         statHasPrev = false
         statEyePrev = false
         statEyeSum = 0f; statEyeMax = 0f; statEyeN = 0
+        depthReady = false
+        rawCameraReady = false
+        lightValid = false
+        prevEyeValid = false
+        headSpeedMps = 0f
         session?.pause()
     }
 
-    fun close() {
+    fun releaseGl() {
+        if (depthTexture != 0) {
+            Gl.delete(depthTexture)
+            depthTexture = 0
+        }
+        if (texture != 0) {
+            Gl.delete(texture)
+            texture = 0
+        }
+        depthW = 0
+        depthH = 0
+        depthReady = false
+    }
+
+    fun resetDepthErrors() {
+        depthErrors = 0
+        depthError = ""
+    }
+
+    /** Turns ARCore automatic depth on/off when supported (honors user setting & thermal guard). */
+    fun setDepthEnabled(on: Boolean) = synchronized(sessionLock) {
+        val s = session ?: return@synchronized
+        val want = on && depthSupported && depthErrors < 5
+        if (want == depthModeActive) return@synchronized
+        runCatching {
+            s.configure(s.config.apply {
+                depthMode = if (want) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
+            })
+            depthModeActive = want
+            if (!want) depthReady = false else depthError = ""
+            Log.i(TAG, "depth mode ${if (want) "on" else "off"}")
+        }.onFailure {
+            Log.w(TAG, "depth mode config", it)
+            depthModeActive = false
+            depthReady = false
+            depthError = "Depth unavailable"
+        }
+    }
+
+    /** Nearest horizontal distance (meters) from [origin] to any scanned vertical wall polygon, or Infinity. */
+    fun nearestWallDistance(origin: FloatArray): Float {
+        var best = Float.POSITIVE_INFINITY
+        val ox = origin[0]
+        val oy = origin[1]
+        val oz = origin[2]
+        for (w in walls) {
+            if (!w.vertical) continue
+            val m = w.matrix
+            val nx = m[4]; val ny = m[5]; val nz = m[6]
+            val dx = ox - m[12]; val dy = oy - m[13]; val dz = oz - m[14]
+            val dist = abs(dx * nx + dy * ny + dz * nz)
+            if (dist >= best || dist > 2.5f) continue
+            // Project onto wall plane and check bounds with small margin.
+            val signed = dx * nx + dy * ny + dz * nz
+            val px = ox - nx * signed - m[12]
+            val py = oy - ny * signed - m[13]
+            val pz = oz - nz * signed - m[14]
+            val sx = px * m[0] + py * m[1] + pz * m[2]
+            val sz = px * m[8] + py * m[9] + pz * m[10]
+            if (Geometry.inside(w.polygon, sx, sz)) best = dist
+        }
+        return best
+    }
+
+    /** Uploads ARCore DEPTH16 (downsampled 4x to GL_RG8) on the GL thread every 4th ARCore frame. */
+    private fun updateDepth(f: Frame) {
+        if (!depthModeActive || !depthSupported) {
+            depthReady = false
+            return
+        }
+        if (depthFrameTick++ % 4 != 0 && depthReady) return
+        val img = try { f.acquireDepthImage16Bits() } catch (_: Exception) { return }
+        try {
+            val plane = img.planes[0]
+            val src = plane.buffer
+            val srcLimit = src.limit()
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
+            val outW = (img.width / 4).coerceAtLeast(1)
+            val outH = (img.height / 4).coerceAtLeast(1)
+            val need = outW * outH * 2
+            val dst = depthUploadBuf?.takeIf { it.capacity() >= need }
+                ?: ByteBuffer.allocateDirect(need).also { depthUploadBuf = it }
+            dst.clear()
+            for (y in 0 until outH) {
+                val sy = y * 4
+                val rowOff = sy * rowStride
+                for (x in 0 until outW) {
+                    val off = rowOff + (x * 4) * pixelStride
+                    if (off + 1 >= srcLimit) {
+                        dst.put(0.toByte())
+                        dst.put(0.toByte())
+                        continue
+                    }
+                    val lo = src.get(off).toInt() and 0xFF
+                    val hi = src.get(off + 1).toInt() and 0xFF
+                    val mm = (lo or (hi shl 8)) and 0x1FFF
+                    dst.put((mm and 0xFF).toByte())
+                    dst.put(((mm ushr 8) and 0xFF).toByte())
+                }
+            }
+            dst.flip()
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            if (depthTexture == 0) {
+                val ids = IntArray(1)
+                GLES30.glGenTextures(1, ids, 0)
+                depthTexture = ids[0]
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, depthTexture)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            } else {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, depthTexture)
+            }
+            GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+            try {
+                if (depthW != outW || depthH != outH) {
+                    GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RG8, outW, outH, 0, GLES30.GL_RG, GLES30.GL_UNSIGNED_BYTE, dst)
+                    depthW = outW
+                    depthH = outH
+                } else {
+                    GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, outW, outH, GLES30.GL_RG, GLES30.GL_UNSIGNED_BYTE, dst)
+                }
+            } finally {
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
+            }
+            depthOriginX = camUvOriginX
+            depthOriginY = camUvOriginY
+            depthXX = camUvXX
+            depthXY = camUvXY
+            depthYX = camUvYX
+            depthYY = camUvYY
+            depthErrors = 0
+            depthReady = true
+        } catch (e: Exception) {
+            Log.w(TAG, "depth read error (${depthErrors + 1})", e)
+            if (++depthErrors >= 5) {
+                depthError = "Depth paused after errors"
+                setDepthEnabled(false)
+            }
+        } finally {
+            runCatching { img.close() }
+        }
+    }
+
+    private fun updateLight(f: Frame) {
+        val est = f.lightEstimate
+        if (est != null && est.state == LightEstimate.State.VALID) {
+            lightIntensity = est.pixelIntensity
+            est.getColorCorrection(lightColorTmp, 0)
+            lightColorR = lightColorTmp[0].coerceAtLeast(0.05f)
+            lightColorG = lightColorTmp[1].coerceAtLeast(0.05f)
+            lightColorB = lightColorTmp[2].coerceAtLeast(0.05f)
+            lightValid = true
+        } else {
+            lightValid = false
+        }
+    }
+
+    fun close() = synchronized(sessionLock) {
         pause()
         cancelSolve()
         solver.shutdownNow()
@@ -584,21 +864,42 @@ class Room(private val context: Context) {
         if (f.timestamp == 0L || f.timestamp == stamp) return false
         stamp = f.timestamp
         newFrame = true
-        // How old is the frame? On a hot phone ARCore falls behind; an old frame gets painted in the wrong place (double image).
-        val lagMs = (android.os.SystemClock.elapsedRealtimeNanos() - f.timestamp) / 1_000_000
-        if (lagChecks < 30) {
-            lagChecks++
-            if (lagMs in 0..300) clockMatches++
+        runCatching {
+            f.transformCoordinates2d(Coordinates2d.VIEW_NORMALIZED, uvIn, Coordinates2d.TEXTURE_NORMALIZED, uvOut)
+            camUvOriginX = uvOut[0]
+            camUvOriginY = uvOut[1]
+            camUvXX = uvOut[2] - uvOut[0]
+            camUvXY = uvOut[3] - uvOut[1]
+            camUvYX = uvOut[4] - uvOut[0]
+            camUvYY = uvOut[5] - uvOut[1]
+            rawCameraReady = texture != 0
         }
-        val clockOk = clockMatches >= 20 // the measurement is only meaningful if the camera clock matches the system clock
+        // Check clock alignment with a rolling recovery window instead of permanently latching false after startup lag.
+        val lagMs = (android.os.SystemClock.elapsedRealtimeNanos() - f.timestamp) / 1_000_000
+        if (lagMs in 0..500) {
+            clockMatches = (clockMatches + 1).coerceAtMost(30)
+        } else if (lagMs < -50 || lagMs > 2500) {
+            clockMatches = (clockMatches - 1).coerceAtLeast(0)
+        }
+        lagChecks = (lagChecks + 1).coerceAtMost(60)
+        val clockOk = clockMatches >= 12
         frameTimeOk = clockOk
         lag = if (clockOk) lagMs else 0
-        fresh = !clockOk || lagMs < 150
-        if (!clockOk || lagMs < 600) lastFrameAt = android.os.SystemClock.uptimeMillis()
+        fresh = !clockOk || lagMs < 220
+        if (!clockOk || lagMs < 800) lastFrameAt = android.os.SystemClock.uptimeMillis()
         frame = f
         val camera = f.camera
         tracked = camera.trackingState == TrackingState.TRACKING
-        fresh = fresh && camera.trackingFailureReason == com.google.ar.core.TrackingFailureReason.NONE
+        val reason = camera.trackingFailureReason
+        trackingIssue = when (reason) {
+            com.google.ar.core.TrackingFailureReason.INSUFFICIENT_LIGHT -> "Too dark — turn on room lights"
+            com.google.ar.core.TrackingFailureReason.EXCESSIVE_MOTION -> "Moving too fast — slow down"
+            com.google.ar.core.TrackingFailureReason.INSUFFICIENT_FEATURES -> "Low detail — aim at textured objects"
+            com.google.ar.core.TrackingFailureReason.CAMERA_UNAVAILABLE -> "Camera busy — waiting"
+            com.google.ar.core.TrackingFailureReason.BAD_STATE -> "Tracking resetting…"
+            else -> ""
+        }
+        fresh = fresh && reason == com.google.ar.core.TrackingFailureReason.NONE
         // Looking for the saved room never times out: it stays silently in the background until the room is found,
         // a fresh scan is started, or the user stops it. There is no panel to dismiss and nothing to wait for.
         if (!tracked) {
@@ -640,7 +941,16 @@ class Room(private val context: Context) {
         }
         // Where the phone is: ARCore's position of this frame, smoothed (see [predictPosition]).
         eyeSmooth.add(scenePose, 12, f.timestamp)
-        // Eye-step stats: how far the smoothed eye position moved since the previous frame.
+        // Eye-step stats and linear head speed (m/s) for obstacle safety breakthrough.
+        if (prevEyeValid && f.timestamp > prevEyeTimeNs) {
+            val dtSec = ((f.timestamp - prevEyeTimeNs) * 1e-9f).coerceAtLeast(0.008f)
+            val dx = position[0] - prevEyeX; val dy = position[1] - prevEyeY; val dz = position[2] - prevEyeZ
+            val rawSpeed = (sqrt(dx * dx + dy * dy + dz * dz) / dtSec).coerceIn(0f, 4f)
+            headSpeedMps += (rawSpeed - headSpeedMps) * 0.25f
+        }
+        prevEyeX = position[0]; prevEyeY = position[1]; prevEyeZ = position[2]
+        prevEyeTimeNs = f.timestamp
+        prevEyeValid = true
         if (statEyePrev) {
             val ex = position[0] - statEye[0]; val ey = position[1] - statEye[1]; val ez = position[2] - statEye[2]
             val es = sqrt(ex * ex + ey * ey + ez * ez)
@@ -648,6 +958,8 @@ class Room(private val context: Context) {
             statEyeN++
         }
         position.copyInto(statEye); statEyePrev = true
+        updateLight(f)
+        updateDepth(f)
         // ARCore's own orientation of this frame anchors the view orientation (see [lockedHead]).
         scenePose.copyInto(arcHead)
         arcHead[12] = 0f; arcHead[13] = 0f; arcHead[14] = 0f; arcHead[15] = 1f
@@ -673,14 +985,16 @@ class Room(private val context: Context) {
         lens[2] = intrinsics.principalPoint[0] / size[0]
         lens[3] = intrinsics.principalPoint[1] / size[1]
 
-        // While plane finding is off, the last found walls stay as they are.
-        if (frames++ % 15 == 0 && findingPlanes) collect(s)
+        // Poll live planes faster while actively scanning (~4 Hz) so walls & floor appear smoothly in real time.
+        val collectEvery = if (scanning) 8 else 15
+        if (frames++ % collectEvery == 0 && findingPlanes) collect(s)
         // 3D points: always while locating (the matcher needs them) and once the room is locked or saved (they
         // grow the learned room model), even if the frame is not perfectly fresh. During a fresh scan only fresh,
         // tracked frames are used, so the points stored with the new room are clean geometry.
         val known = locating || mapLocked || savedThisSession
         val collectPts = known || (findingPlanes && fresh)
-        if (frames % 5 == 0 && collectPts) collectPoints(f, known)
+        val ptsEvery = if (scanning) 3 else 5
+        if (frames % ptsEvery == 0 && collectPts) collectPoints(f, known)
         return true
     }
 
@@ -707,8 +1021,8 @@ class Room(private val context: Context) {
             buf.get(a, 0, need)   // x, y, z, confidence per point, in the ARCore world
             val cx = cameraAr[0]; val cy = cameraAr[1]; val cz = cameraAr[2]
             val s = sceneFromAr
-            // During locating, use lower confidence threshold and larger radius to get more points
-            val confThresh = if (rawAr) 0.15f else 0.25f
+            // During locating or scanning, accept slightly lower confidence so sparse walls still fill in smoothly.
+            val confThresh = if (rawAr) 0.15f else 0.18f
             val maxDist2 = if (rawAr) 64f else 36f  // 8m vs 6m during locating
             for (i in 0 until n) {
                 val o = i * 4
@@ -897,6 +1211,7 @@ class Room(private val context: Context) {
         seedLearnedFromSaved(map, r)
         // Keep the saved 3D points in the scene too (mapped into the live world), so they stay available.
         cloud.clear()
+        cloudRenderCount = -1
         for (pt in map.points) {
             r.toLive(pt.x, pt.y, pt.z, tmp)
             val sx = sceneFromAr[0] * tmp[0] + sceneFromAr[4] * tmp[1] + sceneFromAr[8] * tmp[2] + sceneFromAr[12]

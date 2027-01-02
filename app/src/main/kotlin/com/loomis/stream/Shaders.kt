@@ -24,11 +24,21 @@ vec2 equirect(vec3 d){ return vec2(atan(d.x, -d.z)/(2.0*PI)+0.5, asin(clamp(d.y,
 precision highp float;
 in vec2 vP; out vec4 o;
 uniform sampler2D uEnv; uniform mat4 uHead; uniform vec4 uTan; uniform float uFade; uniform int uCamera; uniform vec2 uCamTan;
-uniform mat4 uCamRel; uniform float uBrightness; uniform float uYawOffset;
+uniform mat4 uCamRel; uniform float uBrightness; uniform float uYawOffset; uniform float uBlend; uniform int uImmersionMask;
 $EQUIRECT
 void main(){
   vec2 t = mix(uTan.xy, uTan.zw, vP*0.5+0.5);
   float br = max(uBrightness, 0.05);
+  float a = 1.0;
+  if(uImmersionMask==1){
+    float r = length(vP * vec2(0.85, 1.0));
+    float centerOpen = uBlend * 1.85 - 0.45;
+    float mask = 1.0 - smoothstep(centerOpen, centerOpen + 0.45, r);
+    a = clamp(mask * smoothstep(0.0, 0.06, uBlend), 0.0, 1.0);
+    if(a <= 0.002) discard;
+  } else {
+    a = clamp(uBlend, 0.0, 1.0);
+  }
   if(uCamera==1){
     // Plain real-world camera with time warp: the newest frame is drawn from the head pose of the moment it was
     // captured, so the room stays where it is while the camera catches up and nothing slides on its own.
@@ -39,7 +49,7 @@ void main(){
     vec2 e = smoothstep(vec2(0.0), vec2(0.035), uv)*smoothstep(vec2(0.0), vec2(0.035), 1.0-uv);
     float side = smoothstep(0.05, 0.25, -r.z);
     vec3 rgb = textureLod(uEnv, vec2(uv.x,1.0-uv.y), 0.0).rgb;
-    o = vec4(rgb*e.x*e.y*side*uFade*br, 1.0);
+    o = vec4(rgb*e.x*e.y*side*uFade*br, a);
   } else {
     vec3 d = normalize(mat3(uHead)*vec3(t,-1.0));
     if(abs(uYawOffset)>0.001){
@@ -53,7 +63,7 @@ void main(){
       for(float l=4.0;l<11.5;l+=1.5){ vec4 s = textureLod(uEnv, uv, l); c += (1.0-c.a)*s*min(1.0,0.35+s.a); }
       c.rgb = mix(vec3(0.16,0.165,0.18), c.rgb/max(c.a,0.004), smoothstep(0.0,0.05,c.a));
     }
-    o = vec4(c.rgb*uFade*br, 1.0);
+    o = vec4(c.rgb*uFade*br, a);
   }
 }"""
 
@@ -87,6 +97,30 @@ in vec2 vT; out vec4 o; uniform samplerExternalOES uTex; uniform float uFade;
 void main(){
   vec2 e = smoothstep(vec2(0.0),vec2(0.03),vT)*smoothstep(vec2(0.0),vec2(0.03),1.0-vT);
   o = vec4(texture(uTex,vT).rgb*uFade, e.x*e.y);
+}"""
+
+    /** Raw live ARCore camera preview: exact 3D pinhole projection via uLive/uLens when available, UV basis fallback before first pose. */
+    const val RAW_CAM_F = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+in vec2 vP; out vec4 o;
+uniform samplerExternalOES uTex; uniform float uFade;
+uniform int uHasLens; uniform mat4 uHead; uniform vec4 uTan; uniform mat4 uLive; uniform vec4 uLens;
+uniform vec2 uUvOrigin; uniform vec2 uUvX; uniform vec2 uUvY;
+void main(){
+  if(uHasLens==1){
+    vec2 t = mix(uTan.xy, uTan.zw, vP * 0.5 + 0.5);
+    vec3 d = normalize(mat3(uHead) * vec3(t, -1.0));
+    vec3 v = transpose(mat3(uLive)) * d;
+    if(v.z > -0.05){ o = vec4(0.0, 0.0, 0.0, 1.0); return; }
+    vec2 p = vec2(uLens.z + uLens.x * v.x / -v.z, uLens.w - uLens.y * v.y / -v.z);
+    vec2 e = smoothstep(vec2(0.0), vec2(0.03), p) * smoothstep(vec2(0.0), vec2(0.03), 1.0 - p);
+    o = vec4(texture(uTex, clamp(p, 0.0, 1.0)).rgb * e.x * e.y * uFade, 1.0);
+  } else {
+    vec2 vn = vec2(vP.x * 0.5 + 0.5, 0.5 - vP.y * 0.5);
+    vec2 uv = clamp(uUvOrigin + uUvX * vn.x + uUvY * vn.y, 0.0, 1.0);
+    o = vec4(texture(uTex, uv).rgb * uFade, 1.0);
+  }
 }"""
 
     /** Small copy of the camera texture for hand tracking; rotated 180 degrees if needed. */
@@ -180,6 +214,8 @@ void main(){
     const val KEYCAP = 6
     /** Keyboard top bar: dark navy, only its top corners rounded. */
     const val KEYBAR = 7
+    /** Custom VR reticle shapes (dot/ring/crosshair/plus) selected via uParam. */
+    const val RETICLE = 8
 
     fun quadF(external: Boolean) = """#version 300 es
 ${if (external) "#extension GL_OES_EGL_image_external_essl3 : require" else ""}
@@ -187,9 +223,26 @@ precision highp float;
 in vec2 vP; in vec2 vUv; in vec3 vW; out vec4 o;
 uniform int uMode; uniform vec2 uSize; uniform float uRadius, uAlpha, uHover, uParam, uPad, uFade;
 uniform vec4 uColor; uniform vec2 uHit; uniform mat4 uTexM;
+uniform vec4 uBorderColor; uniform float uBorderWidth;
 uniform ${if (external) "samplerExternalOES" else "sampler2D"} uTex;
-uniform sampler2D uEnv; uniform mat4 uHeadInv; uniform int uCamera; uniform vec2 uCamTan;
+uniform sampler2D uEnv; uniform mat4 uHeadInv; uniform int uCamera; uniform vec2 uCamTan; uniform float uEnvYaw;
+uniform vec3 uLightTint; uniform float uLightAmp; uniform float uShadowScale;
+uniform int uDepthOn; uniform sampler2D uDepthTex; uniform vec4 uViewRect;
+uniform mat4 uCamRot; uniform vec4 uCamLens;
+uniform vec3 uCamFwd; uniform float uDepthMargin;
 $EQUIRECT
+float depthOcc(){
+  if(uDepthOn==0 || uCamLens.x<=0.01) return 1.0;
+  vec3 v = transpose(mat3(uCamRot)) * vW;
+  if(v.z >= -0.15) return 1.0;
+  float virtZ = -v.z;
+  vec2 duv = vec2(uCamLens.z + uCamLens.x * v.x / virtZ, uCamLens.w - uCamLens.y * v.y / virtZ);
+  if(duv.x < 0.0 || duv.x > 1.0 || duv.y < 0.0 || duv.y > 1.0) return 1.0;
+  vec2 rg = texture(uDepthTex, duv).rg;
+  float dMm = floor(rg.r * 255.0 + 0.5) + floor(rg.g * 255.0 + 0.5) * 256.0;
+  if(dMm <= 80.0 || dMm >= 6000.0) return 1.0;
+  return 1.0 - smoothstep(uDepthMargin, uDepthMargin + 0.14, virtZ - dMm * 0.001);
+}
 float box(vec2 p, vec2 b, float r){ vec2 q=abs(p)-b+r; return length(max(q,0.0))+min(max(q.x,q.y),0.0)-r; }
 vec3 backdrop(vec3 w){
   // Blurred copy of what is behind the glass (room, environment or camera): one lookup in the small mip
@@ -200,6 +253,13 @@ vec3 backdrop(vec3 w){
     vec3 v = mat3(uHeadInv)*d;
     vec2 uv = clamp(v.xy/max(-v.z,0.01)/uCamTan*0.5+0.5, 0.0, 1.0);
     return textureLod(uEnv, vec2(uv.x,1.0-uv.y), 5.5).rgb;
+  }
+  if(uCamera==3){
+    return vec3(0.11, 0.12, 0.14);
+  }
+  if(abs(uEnvYaw)>0.001){
+    float cs = cos(uEnvYaw), sn = sin(uEnvYaw);
+    d = vec3(d.x*cs - d.z*sn, d.y, d.x*sn + d.z*cs);
   }
   // Panorama environments and the scanned room surround (alpha = how much of the room is known).
   vec4 e = textureLod(uEnv, equirect(d), 6.0); return e.rgb/max(e.a,0.05);
@@ -226,12 +286,34 @@ void main(){
   if(uMode==$KEYBAR){ d = min(box(vP,b,min(cr,b.y)), box(vP+vec2(0.0,b.y*0.5),vec2(b.x,b.y*0.5),0.0)); }
   float aa = max(fwidth(d),1e-5); float m = 1.0-smoothstep(-aa,aa*0.2,d);
   vec4 c = uColor;
-  if(uMode==$SHADOW){ float s = 1.0-smoothstep(-uPad*0.5,uPad,d); o = vec4(0.0,0.0,0.0,s*s*uColor.a*uAlpha); return; }
+  float occ = depthOcc();
+  if(uMode==$SHADOW){ float s = 1.0-smoothstep(-uPad*0.5,uPad,d); o = vec4(0.0,0.0,0.0,s*s*uColor.a*uAlpha*max(uShadowScale, 0.5)*occ); return; }
   if(uMode==$RING){
     float r = length(vP); float w = fwidth(r); float R=b.x;
     float ring = smoothstep(R*0.72-w,R*0.72,r)*(1.0-smoothstep(R-w,R,r));
     float a = atan(vP.x,vP.y)/(2.0*PI); a = a<0.0?a+1.0:a;
     o = vec4(uColor.rgb, ring*(a<uParam?1.0:0.22)*uColor.a*uAlpha); return;
+  }
+  if(uMode==$RETICLE){
+    float R = b.x;
+    float r = length(vP);
+    float w = max(fwidth(r), R*0.04);
+    float shape = 0.0;
+    int kind = int(uParam + 0.5);
+    if(kind==1){
+      shape = smoothstep(R*0.62-w, R*0.62, r)*(1.0-smoothstep(R-w, R, r));
+    } else if(kind==2){
+      float ax = abs(vP.x), ay = abs(vP.y);
+      float bar = (ay < R*0.14 && ax > R*0.28 && ax < R) || (ax < R*0.14 && ay > R*0.28 && ay < R) ? 1.0 : 0.0;
+      float centerDot = 1.0 - smoothstep(R*0.16-w, R*0.16+w, r);
+      shape = max(bar, centerDot);
+    } else if(kind==3){
+      float ax = abs(vP.x), ay = abs(vP.y);
+      shape = (ay < R*0.16 && ax < R) || (ax < R*0.16 && ay < R) ? 1.0 : 0.0;
+    } else {
+      shape = 1.0 - smoothstep(R-w, R+w, r);
+    }
+    o = vec4(uColor.rgb, shape*uColor.a*uAlpha); return;
   }
   if(uMode==$KEYBAR){
     // Dark slate-blue title bar fused to the top of the platter: slightly translucent like the rest of the
@@ -258,8 +340,10 @@ void main(){
     // Edge light, lit from above: strongest along the top edge, softer along the bottom, faint on the sides.
     float wdt = max(0.0035, aa*1.2); float rim = smoothstep(-wdt,-wdt*0.2,d);
     float nyv = vP.y/b.y;
-    g += rim*(0.085+0.30*nyv*nyv+0.09*smoothstep(0.0,1.0,nyv));
-    g += 0.035*nyv;
+    vec3 lt = max(uLightTint, vec3(0.5)) * clamp(uLightAmp, 0.65, 1.25);
+    g *= mix(vec3(1.0), lt, 0.55);
+    g += rim*lt*(0.085+0.30*nyv*nyv+0.09*smoothstep(0.0,1.0,nyv));
+    g += 0.035*nyv*lt;
     c = vec4(g, 0.94);
   }
   if(uMode==$KEYGLASS){
@@ -316,8 +400,13 @@ void main(){
     m = max(m,(1.0-smoothstep(-aa,aa*0.2,d-0.0050*pr))*pr);
     c = vec4(face,clamp(a,0.0,1.0));
   }
+  if(uBorderWidth>0.0005 && uBorderColor.a>0.001 && (uMode==$GLASS || uMode==$IMAGE)){
+    float bw = uBorderWidth;
+    float border = smoothstep(-bw-aa, -bw, d)*(1.0-smoothstep(0.0, aa, d));
+    c.rgb = mix(c.rgb, uBorderColor.rgb, clamp(border*uBorderColor.a, 0.0, 1.0));
+  }
   if(uHover>0.001 && uMode!=$KEYCAP){ float h = length(vP-uHit)/max(0.09, min(b.x,b.y)*1.3); c.rgb += uHover*(0.07+0.20*exp(-h*h))*max(c.a,0.0); if(uMode==$SOLID) c.a=max(c.a,uHover*0.16); }
-  o = vec4(c.rgb, c.a*m*uAlpha);
+  o = vec4(c.rgb, c.a*m*uAlpha*occ);
 }"""
 
     const val LENS_V = """#version 300 es
@@ -326,7 +415,7 @@ void main(){ vUv=aUv; gl_Position=vec4(aPos,0.0,1.0); }"""
 
     const val LENS_F = """#version 300 es
 precision highp float;
-in vec3 vUv; out vec4 o; uniform sampler2D uTex; uniform float uChroma; uniform int uGrid;
+in vec3 vUv; out vec4 o; uniform sampler2D uTex; uniform float uChroma; uniform int uGrid; uniform float uVignette;
 vec3 sampleEye(vec2 uv, float eye){
   vec2 c = clamp(uv,0.001,0.999);
   vec2 t = vec2((c.x+eye)*0.5,c.y);
@@ -352,6 +441,11 @@ void main(){
     float crossHair = (mid.x<0.004 && mid.y<0.08) || (mid.y<0.004 && mid.x<0.08) ? 1.0 : 0.0;
     c = mix(c, vec3(0.25, 0.85, 1.0), line * 0.45);
     c = mix(c, vec3(1.0, 0.85, 0.25), crossHair * 0.9);
+  }
+  if(uVignette>0.001){
+    float dist = length((uv - 0.5) * vec2(1.05, 1.05));
+    float vig = smoothstep(0.32, 0.72, dist) * clamp(uVignette, 0.0, 1.0);
+    c *= (1.0 - vig * 0.92);
   }
   o = vec4(c, 1.0);
 }"""
