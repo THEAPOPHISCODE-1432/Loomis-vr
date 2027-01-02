@@ -8,7 +8,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
-import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 
 /**
  * Switch drawn the way iOS draws it: a 51x31 pt pill that turns green with a white knob that slides
@@ -85,8 +85,8 @@ class IosSwitch(context: Context) : View(context) {
     private fun animateTo(target: Float) {
         animator?.cancel()
         animator = ValueAnimator.ofFloat(fraction, target).apply {
-            duration = 200
-            interpolator = DecelerateInterpolator()
+            duration = 150
+            interpolator = EASE_OUT
             addUpdateListener { fraction = it.animatedValue as Float; invalidate() }
             start()
         }
@@ -100,7 +100,8 @@ class IosSwitch(context: Context) : View(context) {
     }
 
     private companion object {
-        const val TRACK_OFF = 0xFF39393D.toInt()
-        const val GREEN = 0xFF34C759.toInt()
+        const val TRACK_OFF = 0xFF2E2E32.toInt()
+        const val GREEN = 0xFF4CC38A.toInt()
+        val EASE_OUT = PathInterpolator(0.22f, 1f, 0.36f, 1f)
     }
 }

@@ -619,10 +619,10 @@ class Scene(
         confirmPanel.targetYaw = headYaw()
         confirmPanel.targetPitch = 0f
         confirmPanel.rebuild {
-            confirmPanel.add(Element(0f, 0f, 1.05f, 0.36f, Shaders.GLASS).apply { radius = 0.06f; color = floatArrayOf(0.08f, 0.09f, 0.14f, 0.65f) })
-            label(confirmPanel, message, 0f, 0.08f, 0.040f, 700, 34f).z = 0.008f
-            confirmPanel.add(Element(-0.22f, -0.075f, 0.36f, 0.095f, Shaders.SOLID).apply {
-                radius = 0.047f; color = floatArrayOf(0.92f, 0.30f, 0.34f, 0.92f)
+            confirmPanel.add(Element(0f, 0f, 1.05f, 0.36f, Shaders.GLASS).apply { radius = 0.045f; color = floatArrayOf(0.08f, 0.09f, 0.11f, 0.68f) })
+            label(confirmPanel, message, 0f, 0.08f, 0.038f, 600, 34f).z = 0.008f
+            confirmPanel.add(Element(-0.22f, -0.075f, 0.36f, 0.092f, Shaders.SOLID).apply {
+                radius = 0.024f; color = floatArrayOf(0.898f, 0.282f, 0.302f, 0.90f)
                 onClick = {
                     val run = pendingConfirm
                     pendingConfirm = null
@@ -630,12 +630,12 @@ class Scene(
                     run?.invoke()
                 }
             })
-            label(confirmPanel, "Confirm", -0.22f, -0.075f, 0.036f, 650, 14f).z = 0.01f
-            confirmPanel.add(Element(0.22f, -0.075f, 0.36f, 0.095f, Shaders.SOLID).apply {
-                radius = 0.047f; color = floatArrayOf(1f, 1f, 1f, 0.18f)
+            label(confirmPanel, "Confirm", -0.22f, -0.075f, 0.036f, 550, 14f).z = 0.01f
+            confirmPanel.add(Element(0.22f, -0.075f, 0.36f, 0.092f, Shaders.SOLID).apply {
+                radius = 0.024f; color = floatArrayOf(1f, 1f, 1f, 0.14f)
                 onClick = { pendingConfirm = null; confirmPanel.visible = false }
             })
-            label(confirmPanel, "Cancel", 0.22f, -0.075f, 0.036f, 600, 14f).z = 0.01f
+            label(confirmPanel, "Cancel", 0.22f, -0.075f, 0.036f, 500, 14f).z = 0.01f
         }
         confirmPanel.settle()
     }
@@ -1016,65 +1016,63 @@ class Scene(
     private fun buildAi() {
         val snap = host.aiSnapshot()
         val w = 1.48f
-        home.add(Element(0f, 0f, w, 1.18f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
-        val modeLabel = if (prefs.aiPrivateMode) "PRIVATE" else AiMode.fromIndex(prefs.aiMode).label.uppercase()
-        label(home, "Hybrid AI  ·  $modeLabel", 0f, 0.47f, 0.052f, 700, 32f).z = 0.005f
+        val th = UiThemePreset.entries[prefs.uiThemePreset.coerceIn(0, UiThemePreset.entries.lastIndex)]
+        home.add(Element(0f, 0f, w, 1.18f, Shaders.GLASS).apply { radius = 0.06f; color = floatArrayOf(0f, 0f, 0f, 0f) })
+        val modeLabel = if (prefs.aiPrivateMode) "Private" else AiMode.fromIndex(prefs.aiMode).label
+        label(home, "Hybrid AI  ·  $modeLabel", 0f, 0.47f, 0.048f, 600, 32f).z = 0.005f
         val sub = buildString {
             append(snap.backend)
             if (snap.resourceLine.isNotEmpty()) append("  ·  ").append(snap.resourceLine)
         }
-        label(home, sub, 0f, 0.375f, 0.030f, 500, 48f, alpha = 0.85f).z = 0.005f
+        label(home, sub, 0f, 0.375f, 0.029f, 400, 48f, alpha = 0.80f).z = 0.005f
         if (snap.prompt.isNotEmpty()) {
-            label(home, "You: ${snap.prompt}", 0f, 0.285f, 0.030f, 550, 46f, alpha = 0.78f).z = 0.005f
+            label(home, "Prompt: ${snap.prompt}", 0f, 0.285f, 0.029f, 500, 46f, alpha = 0.78f).z = 0.005f
         }
-        // Dark inset response card showing up to 4 wrapped lines of real streaming/cloud/vision output.
+        // Calm dark inset card showing up to 4 wrapped lines of model or vision output.
         home.add(Element(0f, 0.085f, w - 0.14f, 0.33f, Shaders.SOLID).apply {
-            radius = 0.045f; color = floatArrayOf(0f, 0f, 0f, 0.28f); z = 0.002f
+            radius = 0.032f; color = floatArrayOf(0f, 0f, 0f, 0.30f); z = 0.002f
         })
         val wrapped = wrapLines(snap.reply, 52, 4)
         wrapped.forEachIndexed { idx, ln ->
             val ly = 0.195f - idx * 0.072f
-            label(home, ln, -w / 2 + 0.11f, ly, 0.031f, 500, 46f, align = -1f).z = 0.006f
+            label(home, ln, -w / 2 + 0.11f, ly, 0.031f, 400, 46f, align = -1f).z = 0.006f
         }
         if (snap.status.isNotEmpty()) {
-            label(home, snap.status, 0f, -0.11f, 0.027f, 500, 50f, alpha = 0.75f).z = 0.005f
+            label(home, snap.status, 0f, -0.11f, 0.027f, 400, 50f, alpha = 0.74f).z = 0.005f
         }
 
-        fun pillBtn(cx: Float, cy: Float, bw: Float, textLbl: String, accent: Boolean = false, action: () -> Unit) {
-            home.add(Element(cx, cy, bw, 0.095f, Shaders.SOLID).apply {
-                radius = 0.0475f
-                color = if (accent) floatArrayOf(0.22f, 0.56f, 0.96f, 0.90f) else floatArrayOf(1f, 1f, 1f, 0.16f)
+        fun actionChip(cx: Float, cy: Float, bw: Float, textLbl: String, accent: Boolean = false, action: () -> Unit) {
+            home.add(Element(cx, cy, bw, 0.092f, Shaders.SOLID).apply {
+                radius = 0.024f
+                color = if (accent) floatArrayOf(th.r, th.g, th.b, 0.44f) else floatArrayOf(1f, 1f, 1f, 0.12f)
                 hitPad = 0.01f
                 onClick = action
             })
-            label(home, textLbl, cx, cy, 0.033f, 600, 18f).z = 0.008f
+            label(home, textLbl, cx, cy, 0.032f, if (accent) 600 else 500, 18f).z = 0.008f
         }
-        // Primary AI actions row
         val r1 = -0.22f
-        pillBtn(-0.48f, r1, 0.29f, if (snap.listening) "Stop Mic" else "Voice AI", accent = snap.listening) { host.aiVoiceToggle() }
-        pillBtn(-0.16f, r1, 0.29f, "OCR Text") { host.aiScanOcr() }
-        pillBtn(0.16f, r1, 0.29f, "See Scene") { host.aiDescribeScene() }
-        pillBtn(0.48f, r1, 0.29f, if (snap.busy) "Stop" else if (snap.localLoaded) "Unload Qwen" else "Load Qwen") {
+        actionChip(-0.48f, r1, 0.29f, if (snap.listening) "Stop mic" else "Voice", accent = snap.listening) { host.aiVoiceToggle() }
+        actionChip(-0.16f, r1, 0.29f, "OCR text") { host.aiScanOcr() }
+        actionChip(0.16f, r1, 0.29f, "See scene") { host.aiDescribeScene() }
+        actionChip(0.48f, r1, 0.29f, if (snap.busy) "Stop" else if (snap.localLoaded) "Unload model" else "Load model") {
             if (snap.busy) host.aiCancel() else host.aiLoadToggle()
         }
-        // Quick VR control chips row
         val r2 = -0.35f
-        pillBtn(-0.48f, r2, 0.29f, "Arc Layout") { executeAiCommand(VrCommand.ArrangeWindows(SnapFormation.ARC)) }
-        pillBtn(-0.16f, r2, 0.29f, "Meadow") { executeAiCommand(VrCommand.SwitchEnvironment(Environment.PHOTO_BASE + 1, "Meadow")) }
-        pillBtn(0.16f, r2, 0.29f, "Wireframe") { executeAiCommand(VrCommand.SetVisualizer(RoomVisualizerMode.WIREFRAME)) }
-        pillBtn(0.48f, r2, 0.29f, "Save Space") { executeAiCommand(VrCommand.SaveWorkspace("Quick")) }
-        // Mode & Private toggle row
+        actionChip(-0.48f, r2, 0.29f, "Arc layout") { executeAiCommand(VrCommand.ArrangeWindows(SnapFormation.ARC)) }
+        actionChip(-0.16f, r2, 0.29f, "Meadow") { executeAiCommand(VrCommand.SwitchEnvironment(Environment.PHOTO_BASE + 1, "Meadow")) }
+        actionChip(0.16f, r2, 0.29f, "Wireframe") { executeAiCommand(VrCommand.SetVisualizer(RoomVisualizerMode.WIREFRAME)) }
+        actionChip(0.48f, r2, 0.29f, "Save space") { executeAiCommand(VrCommand.SaveWorkspace("Quick")) }
         val r3 = -0.475f
-        pillBtn(-0.43f, r3, 0.24f, "Auto", accent = !prefs.aiPrivateMode && prefs.aiMode == 0) {
+        actionChip(-0.43f, r3, 0.24f, "Auto", accent = !prefs.aiPrivateMode && prefs.aiMode == 0) {
             prefs.aiPrivateMode = false; prefs.aiMode = 0; buildHome()
         }
-        pillBtn(-0.16f, r3, 0.24f, "Offline", accent = !prefs.aiPrivateMode && prefs.aiMode == 1) {
+        actionChip(-0.16f, r3, 0.24f, "Offline", accent = !prefs.aiPrivateMode && prefs.aiMode == 1) {
             prefs.aiPrivateMode = false; prefs.aiMode = 1; buildHome()
         }
-        pillBtn(0.11f, r3, 0.24f, "Cloud", accent = !prefs.aiPrivateMode && prefs.aiMode == 2) {
+        actionChip(0.11f, r3, 0.24f, "Cloud", accent = !prefs.aiPrivateMode && prefs.aiMode == 2) {
             prefs.aiPrivateMode = false; prefs.aiMode = 2; buildHome()
         }
-        pillBtn(0.43f, r3, 0.34f, if (prefs.aiPrivateMode) "Private: ON" else "Private: OFF", accent = prefs.aiPrivateMode) {
+        actionChip(0.43f, r3, 0.34f, if (prefs.aiPrivateMode) "Private: on" else "Private: off", accent = prefs.aiPrivateMode) {
             prefs.aiPrivateMode = !prefs.aiPrivateMode; buildHome()
         }
     }
@@ -1218,7 +1216,7 @@ class Scene(
                 color = if (sel) floatArrayOf(themePreset.r, themePreset.g, themePreset.b, 0.42f) else floatArrayOf(1f, 1f, 1f, 0f)
                 onClick = { settingsPage = sp; buildHome() }
             })
-            label(home, sp.label, cx, cy, 0.032f, if (sel) 700 else 550, 10f).z = 0.006f
+            label(home, sp.label, cx, cy, 0.032f, if (sel) 600 else 450, 10f).z = 0.006f
         }
 
         val rows = 9
@@ -1452,7 +1450,7 @@ class Scene(
             SettingsPage.PROFILES -> {
                 val activeName = interactionProfiles.firstOrNull { it.id == prefs.activeProfileId }?.name ?: "Productivity"
                 val yHead = rowY()
-                label(home, "Active profile: $activeName", 0f, yHead, 0.040f, 700, 38f).z = 0.005f
+                label(home, "Active profile: $activeName", 0f, yHead, 0.040f, 600, 38f).z = 0.005f
                 val chunked = interactionProfiles.take(6).chunked(3)
                 chunked.forEach { row ->
                     actionRow(row.map { p -> (if (p.id == prefs.activeProfileId) "● ${p.name}" else p.name) to { applyInteractionProfile(p) } })
@@ -2710,7 +2708,7 @@ class Scene(
             scanKey = key
             scan.rebuild {
                 scan.add(Element(0f, 0f, 1.26f, 0.66f, Shaders.GLASS).apply { radius = 0.08f; color = floatArrayOf(0f, 0f, 0f, 0.15f) })
-                label(scan, if (room.tracked) "Scan your room  ·  $value%" else "Scan your room", 0f, 0.245f, 0.05f, 700).z = 0.005f
+                label(scan, if (room.tracked) "Scan your room  ·  $value%" else "Scan your room", 0f, 0.245f, 0.048f, 600).z = 0.005f
                 label(scan, hint, 0f, 0.165f, 0.036f, 500, 33f).z = 0.005f
                 scan.add(Element(0f, 0.10f, 1.08f, 0.024f, Shaders.SOLID).apply { radius = 0.012f; color = floatArrayOf(1f, 1f, 1f, 0.2f); z = 0.004f })
                 val w = 1.08f * (value / 100f).coerceAtLeast(0.03f)

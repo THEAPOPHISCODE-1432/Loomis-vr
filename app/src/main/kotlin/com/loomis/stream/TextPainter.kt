@@ -200,17 +200,13 @@ class TextPainter(context: Context) {
                 c.drawLine(48f, 48f, 16f, 32f, line)
             }
             Glyph.SPARKLE -> {
-                // Four-point AI assistant star with a smaller secondary star.
-                c.drawPath(Path().apply {
-                    moveTo(44f, 12f); quadTo(44f, 44f, 76f, 44f)
-                    quadTo(44f, 44f, 44f, 76f); quadTo(44f, 44f, 12f, 44f)
-                    quadTo(44f, 44f, 44f, 12f); close()
-                }, fill)
-                c.drawPath(Path().apply {
-                    moveTo(74f, 14f); quadTo(74f, 25f, 85f, 25f)
-                    quadTo(74f, 25f, 74f, 36f); quadTo(74f, 25f, 63f, 25f)
-                    quadTo(74f, 25f, 74f, 14f); close()
-                }, fill)
+                // Calm geometric prompt/node glyph matching Loomis optical line icons (replaces sparkle star).
+                c.drawCircle(48f, 48f, 26f, line)
+                c.drawCircle(48f, 48f, 7f, fill)
+                c.drawLine(48f, 12f, 48f, 20f, line)
+                c.drawLine(48f, 76f, 48f, 84f, line)
+                c.drawLine(12f, 48f, 20f, 48f, line)
+                c.drawLine(76f, 48f, 84f, 48f, line)
             }
         }
         upload(bitmap)

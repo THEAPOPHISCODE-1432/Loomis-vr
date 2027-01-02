@@ -14,6 +14,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.animation.PathInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -77,7 +78,7 @@ class StartActivity : ComponentActivity() {
     @Volatile private var aiActiveDownloadId: String? = null
     @Volatile private var aiTestReply: String? = null
     @Volatile private var aiTestBusy = false
-    @Volatile private var cachedHwText: String = "Checking device..."
+    @Volatile private var cachedHwText: String = "Checking device"
     private var liveProgressBar: ProgressBar? = null
     private var liveProgressLabel: TextView? = null
     private var profileStatus: String? = null
@@ -128,7 +129,7 @@ class StartActivity : ComponentActivity() {
                     if (c.moveToFirst()) c.getString(0) else null
                 }
             }.getOrNull() ?: "qwen3-1.7b.gguf"
-            aiModelStatus = "Importing $name..."
+            aiModelStatus = "Importing $name"
             aiProgressPct = 0
             render()
             aiExecutor.execute {
@@ -237,14 +238,14 @@ class StartActivity : ComponentActivity() {
 
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(BG)
         }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(16), dp(20), dp(12))
         }
-        header.addView(label("Loomis", 28f, 600, TEXT).apply { letterSpacing = -0.02f })
-        header.addView(label("Spatial workspace and hybrid AI for your headset", 14f, 400, TEXT_2).apply {
+        header.addView(label("Loomis", 28f, 500, TEXT).apply { letterSpacing = -0.02f })
+        header.addView(label("Spatial workspace and local AI for your headset", 14f, 400, TEXT_2).apply {
             setPadding(0, dp(4), 0, dp(12))
         })
         statusStrip = LinearLayout(this).apply {
@@ -256,7 +257,7 @@ class StartActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(4), dp(4), dp(4), dp(4))
             background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
+                cornerRadius = dp(12).toFloat()
                 setColor(CARD)
                 setStroke(maxOf(1, dp(1) / 2), HAIRLINE)
             }
@@ -266,7 +267,7 @@ class StartActivity : ComponentActivity() {
 
         list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(4), dp(20), dp(20))
+            setPadding(dp(20), dp(8), dp(20), dp(20))
         }
         scroll = ScrollView(this).apply {
             isFillViewport = false
@@ -279,7 +280,7 @@ class StartActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(16))
-            setBackgroundColor(0xF00A0A0C.toInt())
+            setBackgroundColor(SURFACE_DEEP)
         }
         footerBar.addView(pill("Start VR", Pill.Primary) { enter(true) },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.4f).apply { rightMargin = dp(8) })
@@ -355,6 +356,9 @@ class StartActivity : ComponentActivity() {
         activeTab = tab
         render()
         scroll.scrollTo(0, 0)
+        list.alpha = 0f
+        list.translationY = dp(8).toFloat()
+        list.animate().alpha(1f).translationY(0f).setDuration(180L).setInterpolator(EASE_OUT).start()
     }
 
     /** Updates progress label and bar in place so typing in EditText fields is never interrupted. */
@@ -405,15 +409,15 @@ class StartActivity : ComponentActivity() {
             return LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(8), dp(4), dp(10), dp(4))
+                setPadding(dp(8), dp(4), dp(8), dp(4))
                 background = GradientDrawable().apply {
-                    cornerRadius = dp(12).toFloat()
+                    cornerRadius = dp(8).toFloat()
                     setColor(CARD)
                     setStroke(maxOf(1, dp(1) / 2), HAIRLINE)
                 }
                 addView(View(this@StartActivity).apply {
                     background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(dotColor) }
-                }, LinearLayout.LayoutParams(dp(6), dp(6)).apply { rightMargin = dp(6) })
+                }, LinearLayout.LayoutParams(dp(8), dp(8)).apply { rightMargin = dp(8) })
                 addView(label(name, 12f, 500, if (state == 2) TEXT else TEXT_2))
             }
         }
@@ -425,23 +429,22 @@ class StartActivity : ComponentActivity() {
         )
         items.forEachIndexed { idx, (name, st) ->
             statusStrip.addView(chip(name, st), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-                if (idx < items.lastIndex) rightMargin = dp(6)
+                if (idx < items.lastIndex) rightMargin = dp(8)
             })
         }
     }
 
     private fun renderTabBar() {
         tabBar.removeAllViews()
-        val accent = accentColorInt()
         DashTab.entries.forEach { tab ->
             val selected = tab == activeTab
-            val view = label(tab.label, 13f, if (selected) 600 else 500, if (selected) Color.WHITE else TEXT_2).apply {
+            val view = label(tab.label, 13f, if (selected) 500 else 400, if (selected) TEXT else TEXT_2).apply {
                 gravity = Gravity.CENTER
-                minHeight = dp(34)
+                minHeight = dp(36)
                 background = if (selected) GradientDrawable().apply {
-                    cornerRadius = dp(10).toFloat()
+                    cornerRadius = dp(8).toFloat()
                     setColor(FIELD_ACTIVE)
-                    setStroke(maxOf(1, dp(1) / 2), (accent and 0x00FFFFFF) or 0x66000000)
+                    setStroke(maxOf(1, dp(1) / 2), HAIRLINE_STRONG)
                 } else null
                 isClickable = true
                 isFocusable = true
@@ -466,7 +469,7 @@ class StartActivity : ComponentActivity() {
 
         card("Room memory") {
             addView(body("Saves walls, floor, ceiling and furniture tops locally so windows return where you left them."))
-            addView(label(SpatialStore.summary(this@StartActivity), 13f, 500, TEXT_3).apply { setPadding(0, 0, 0, dp(10)) })
+            addView(label(SpatialStore.summary(this@StartActivity), 13f, 500, TEXT_3).apply { setPadding(0, 0, 0, dp(12)) })
             addView(divider())
             addView(toggleRow("Scan room on entry", prefs.room) { prefs.room = it })
             addView(divider())
@@ -580,11 +583,14 @@ class StartActivity : ComponentActivity() {
         val freeMb = LocalModelManager.freeSpaceMb(this)
 
         card("Local AI model manager") {
-            addView(body("Qwen3 0.6B is preloaded in default builds and unpacks once on first launch. Upgrade to Qwen3 1.7B for stronger reasoning on 8 GB Snapdragon phones."))
-            addView(label("$hwText · ${freeMb} MB storage free", 12f, 500, TEXT_3).apply { setPadding(0, 0, 0, dp(10)) })
+            addView(body("Qwen3 0.6B unpacks once on first launch. Upgrade to Qwen3 1.7B for 8 GB Snapdragon devices."))
+            addView(label("$hwText · ${freeMb} MB free", 12f, 400, TEXT_3).apply {
+                fontFeatureSettings = "tnum"
+                setPadding(0, 0, 0, dp(12))
+            })
 
             val progLbl = label(aiModelStatus.orEmpty(), 13f, 500, TEXT).apply {
-                setPadding(0, 0, 0, dp(6))
+                setPadding(0, 0, 0, dp(8))
                 visibility = if (aiModelStatus.isNullOrEmpty()) View.GONE else View.VISIBLE
             }
             liveProgressLabel = progLbl
@@ -597,7 +603,7 @@ class StartActivity : ComponentActivity() {
                 progressBackgroundTintList = ColorStateList.valueOf(FIELD)
             }
             liveProgressBar = bar
-            addView(bar, params(bottom = 10))
+            addView(bar, params(bottom = 12))
 
             LocalModelCatalog.ALL.forEach { spec ->
                 val installed = LocalModelManager.installedFile(this@StartActivity, spec)
@@ -606,7 +612,7 @@ class StartActivity : ComponentActivity() {
                 addView(divider())
                 val row = LinearLayout(this@StartActivity).apply {
                     orientation = LinearLayout.VERTICAL
-                    setPadding(0, dp(10), 0, dp(10))
+                    setPadding(0, dp(12), 0, dp(12))
                 }
                 val top = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
                 top.addView(label(spec.displayName, 15f, 600, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -652,7 +658,7 @@ class StartActivity : ComponentActivity() {
             addView(body("Send a real prompt to your active local Qwen3 model or configured cloud key without entering VR."))
             val promptInput = field("Ask Loomis something")
             addView(promptInput, params(bottom = 8))
-            addView(pill(if (aiTestBusy) "Thinking..." else "Run prompt", if (aiTestBusy) Pill.Tinted else Pill.Primary) {
+            addView(pill(if (aiTestBusy) "Thinking" else "Run prompt", if (aiTestBusy) Pill.Tinted else Pill.Primary) {
                 if (aiTestBusy) return@pill
                 val q = promptInput.text.toString().trim()
                 if (q.isEmpty()) return@pill
@@ -660,7 +666,7 @@ class StartActivity : ComponentActivity() {
             })
             aiTestReply?.let { reply ->
                 addView(label(reply, 13f, 400, TEXT_2).apply {
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    setPadding(dp(12), dp(12), dp(12), dp(12))
                     background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(FIELD) }
                 }, params(top = 10))
             }
@@ -672,7 +678,7 @@ class StartActivity : ComponentActivity() {
                 val active = prefs.aiMode == idx
                 modeRow.addView(pill(mode.label, if (active) Pill.Primary else Pill.Tinted) {
                     prefs.aiMode = idx; render()
-                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < 2) rightMargin = dp(6) })
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < 2) rightMargin = dp(8) })
             }
             addView(modeRow, params(bottom = 8))
             addView(toggleRow("Private mode (strictly offline)", prefs.aiPrivateMode) { prefs.aiPrivateMode = it })
@@ -696,7 +702,7 @@ class StartActivity : ComponentActivity() {
             CloudProvider.entries.forEachIndexed { idx, prov ->
                 provRow.addView(pill("Prefer ${prov.label}", if (prefs.aiCloudProvider == idx) Pill.Primary else Pill.Tinted) {
                     prefs.aiCloudProvider = idx; render()
-                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx == 0) rightMargin = dp(6) })
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx == 0) rightMargin = dp(8) })
             }
             addView(provRow, params(bottom = 8))
             val openAiInput = field(
@@ -730,7 +736,7 @@ class StartActivity : ComponentActivity() {
         if (aiActiveDownloadId != null) return
         aiActiveDownloadId = spec.id
         aiProgressPct = 0
-        aiModelStatus = "Connecting to Hugging Face..."
+        aiModelStatus = "Connecting to Hugging Face"
         render()
         aiExecutor.execute {
             LocalModelManager.downloadModel(this, spec, prefs) { p ->
@@ -819,9 +825,9 @@ class StartActivity : ComponentActivity() {
 
         card("Game controllers") {
             addView(body("Supports Xbox, PlayStation, Switch and generic HID controllers. Battery and rumble appear only when exposed by Android."))
-            addView(label(gamepadManager.statusSummary(), 13f, 500, TEXT_2).apply { setPadding(0, 0, 0, dp(10)) })
+            addView(label(gamepadManager.statusSummary(), 13f, 500, TEXT_2).apply { setPadding(0, 0, 0, dp(12)) })
             val roles = StickRole.entries
-            addView(label("Left stick role", 13f, 500, TEXT_3).apply { setPadding(0, dp(4), 0, dp(6)) })
+            addView(label("Left stick role", 13f, 500, TEXT_3).apply { setPadding(0, dp(4), 0, dp(8)) })
             val lRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
             roles.take(4).forEachIndexed { idx, r ->
                 val shortLbl = if (r == StickRole.TURN) "Turn" else r.label.substringBefore(' ')
@@ -829,8 +835,8 @@ class StartActivity : ComponentActivity() {
                     prefs.controllerLeftStickRole = idx; render()
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < 3) rightMargin = dp(4) })
             }
-            addView(lRow, params(bottom = 10))
-            addView(label("Right stick role", 13f, 500, TEXT_3).apply { setPadding(0, dp(4), 0, dp(6)) })
+            addView(lRow, params(bottom = 12))
+            addView(label("Right stick role", 13f, 500, TEXT_3).apply { setPadding(0, dp(4), 0, dp(8)) })
             val rRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
             roles.take(4).forEachIndexed { idx, r ->
                 val shortLbl = if (r == StickRole.TURN) "Turn" else r.label.substringBefore(' ')
@@ -885,17 +891,17 @@ class StartActivity : ComponentActivity() {
         }
 
         card("VR comfort, pointer & themes") {
-            addView(label("Accent theme", 13f, 500, TEXT_3).apply { setPadding(0, 0, 0, dp(6)) })
+            addView(label("Accent theme", 13f, 500, TEXT_3).apply { setPadding(0, 0, 0, dp(8)) })
             UiThemePreset.entries.chunked(3).forEach { chunk ->
                 val row = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
                 chunk.forEachIndexed { idx, t ->
                     row.addView(pill(t.label, if (prefs.uiThemePreset == t.ordinal) Pill.Primary else Pill.Tinted) {
                         prefs.uiThemePreset = t.ordinal; render()
-                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < chunk.lastIndex) rightMargin = dp(6) })
+                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < chunk.lastIndex) rightMargin = dp(8) })
                 }
-                addView(row, params(bottom = 6))
+                addView(row, params(bottom = 8))
             }
-            addView(label("Window border", 13f, 500, TEXT_3).apply { setPadding(0, dp(6), 0, dp(6)) })
+            addView(label("Window border", 13f, 500, TEXT_3).apply { setPadding(0, dp(8), 0, dp(8)) })
             val bRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
             BorderStyle.entries.forEachIndexed { idx, b ->
                 bRow.addView(pill(b.label, if (prefs.windowBorderStyle == idx) Pill.Primary else Pill.Tinted) {
@@ -903,14 +909,14 @@ class StartActivity : ComponentActivity() {
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < 3) rightMargin = dp(4) })
             }
             addView(bRow, params(bottom = 8))
-            addView(label("Reticle shape", 13f, 500, TEXT_3).apply { setPadding(0, dp(4), 0, dp(6)) })
+            addView(label("Reticle shape", 13f, 500, TEXT_3).apply { setPadding(0, dp(4), 0, dp(8)) })
             val rtRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
             ReticleShape.entries.forEachIndexed { idx, rs ->
                 rtRow.addView(pill(rs.label, if (prefs.reticleShape == idx) Pill.Primary else Pill.Tinted) {
                     prefs.reticleShape = idx; render()
-                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < 4) rightMargin = dp(3) })
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < 4) rightMargin = dp(4) })
             }
-            addView(rtRow, params(bottom = 6))
+            addView(rtRow, params(bottom = 8))
             addView(toggleRow("Laser pointer beam", prefs.laserEnabled) { prefs.laserEnabled = it })
             addView(sliderRow("Pointer thickness", prefs.pointerThicknessPct, 50, 220, { "$it%" }) { prefs.pointerThicknessPct = it })
             addView(sliderRow("Pointer sensitivity", prefs.pointerSensitivityPct, 50, 220, { "$it%" }) { prefs.pointerSensitivityPct = it })
@@ -919,9 +925,9 @@ class StartActivity : ComponentActivity() {
             TurnMode.entries.forEachIndexed { idx, tm ->
                 tRow.addView(pill(tm.label, if (prefs.turnMode == idx) Pill.Primary else Pill.Tinted) {
                     prefs.turnMode = idx; render()
-                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx == 0) rightMargin = dp(6) })
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx == 0) rightMargin = dp(8) })
             }
-            addView(tRow, params(top = 8, bottom = 6))
+            addView(tRow, params(top = 8, bottom = 8))
             addView(sliderRow("Snap turn angle", prefs.snapTurnDeg, 15, 90, { "$it°" }) { prefs.snapTurnDeg = it })
             addView(sliderRow("Smooth turn speed", prefs.smoothTurnDegPerSec, 25, 180, { "$it°/s" }) { prefs.smoothTurnDegPerSec = it })
             addView(sliderRow("Comfort vignette", prefs.vignettePct, 0, 100, { "$it%" }) { prefs.vignettePct = it })
@@ -932,7 +938,7 @@ class StartActivity : ComponentActivity() {
                     prefs.windowAnchorMode = idx; render()
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < 2) rightMargin = dp(4) })
             }
-            addView(aRow, params(top = 8, bottom = 6))
+            addView(aRow, params(top = 8, bottom = 8))
             addView(sliderRow("Motion sensitivity", prefs.motionSensitivityPct, 40, 180, { "$it%" }) { prefs.motionSensitivityPct = it })
             addView(divider())
             addView(toggleRow("Game mode profile", prefs.gameModeEnabled) { prefs.gameModeEnabled = it })
@@ -952,8 +958,8 @@ class StartActivity : ComponentActivity() {
             kbRow.addView(pill("Layout: ${layouts[prefs.kbLayout.coerceIn(0, layouts.lastIndex)].label}", Pill.Tinted) {
                 prefs.kbLayout = (prefs.kbLayout + 1) % layouts.size; render()
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(kbRow, params(top = 6, bottom = 10))
-            addView(label("Quick snippets (one per line)", 13f, 500, TEXT_3).apply { setPadding(0, 0, 0, dp(6)) })
+            addView(kbRow, params(top = 8, bottom = 12))
+            addView(label("Quick snippets (one per line)", 13f, 500, TEXT_3).apply { setPadding(0, 0, 0, dp(8)) })
             val snipInput = field("Add snippets").apply {
                 setText(KeyboardSnippets.format(KeyboardSnippets.parse(prefs.kbSnippetsRaw)))
                 isSingleLine = false
@@ -981,19 +987,19 @@ class StartActivity : ComponentActivity() {
                         applyProfileToPrefs(p)
                         profileStatus = "Active: ${p.name}"
                         render()
-                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < chunk.lastIndex) rightMargin = dp(6) })
+                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < chunk.lastIndex) rightMargin = dp(8) })
                 }
-                addView(row, params(bottom = 6))
+                addView(row, params(bottom = 8))
             }
             addView(divider().apply { (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8) })
-            addView(label("Backup & restore (versioned JSON)", 13f, 500, TEXT_3).apply { setPadding(0, dp(10), 0, dp(8)) })
+            addView(label("Backup & restore (versioned JSON)", 13f, 500, TEXT_3).apply { setPadding(0, dp(12), 0, dp(8)) })
             val bakRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
             bakRow.addView(pill("Export JSON", Pill.Tinted) { exportProfilesDoc.launch("loomis-profiles.json") },
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
             bakRow.addView(pill("Import JSON", Pill.Tinted) { importProfilesDoc.launch(arrayOf("application/json", "*/*")) },
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(bakRow)
-            profileStatus?.let { addView(label(it, 13f, 500, TEXT_2).apply { setPadding(0, dp(10), 0, 0) }) }
+            profileStatus?.let { addView(label(it, 13f, 500, TEXT_2).apply { setPadding(0, dp(12), 0, 0) }) }
         }
     }
 
@@ -1075,11 +1081,11 @@ class StartActivity : ComponentActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(16))
             background = GradientDrawable().apply {
-                cornerRadius = dp(20).toFloat()
+                cornerRadius = dp(16).toFloat()
                 setColor(CARD)
                 setStroke(maxOf(1, dp(1) / 2), HAIRLINE)
             }
-            addView(label(title, 16f, 600, TEXT).apply { setPadding(0, 0, 0, dp(8)) })
+            addView(label(title, 15f, 500, TEXT).apply { setPadding(0, 0, 0, dp(8)) })
             build()
         }
         list.addView(view, params(bottom = 12))
@@ -1094,20 +1100,20 @@ class StartActivity : ComponentActivity() {
         typeface = resources.getFont(R.font.inter)
         isSingleLine = true
         background = GradientDrawable().apply {
-            cornerRadius = dp(12).toFloat()
+            cornerRadius = dp(8).toFloat()
             setColor(FIELD)
             setStroke(maxOf(1, dp(1) / 2), HAIRLINE)
         }
-        setPadding(dp(12), dp(10), dp(12), dp(10))
+        setPadding(dp(12), dp(12), dp(12), dp(12))
     }
 
     private fun body(value: String, bottom: Int = 12) = label(value, 14f, 400, TEXT_2).apply {
         setPadding(0, 0, 0, dp(bottom))
-        setLineSpacing(0f, 1.18f)
+        setLineSpacing(0f, 1.2f)
     }
 
     private fun divider() = View(this).apply {
-        setBackgroundColor(SEPARATOR)
+        setBackgroundColor(HAIRLINE)
         layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, maxOf(1, (resources.displayMetrics.density * 0.6f).toInt()))
     }
 
@@ -1124,14 +1130,14 @@ class StartActivity : ComponentActivity() {
             setPadding(0, dp(8), 0, dp(4))
         }
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val valueLabel = label(fmt(value), 13f, 600, TEXT_2)
-        top.addView(label(title, 14f, 500, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        val valueLabel = label(fmt(value), 13f, 500, TEXT_2).apply { fontFeatureSettings = "tnum" }
+        top.addView(label(title, 14f, 400, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         top.addView(valueLabel)
         val bar = SeekBar(this).apply {
             this.max = (max - min).coerceAtLeast(1)
             progress = (value - min).coerceIn(0, this.max)
             progressTintList = ColorStateList.valueOf(accentColorInt())
-            thumbTintList = ColorStateList.valueOf(Color.WHITE)
+            thumbTintList = ColorStateList.valueOf(TEXT)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     val v = min + p
@@ -1151,10 +1157,10 @@ class StartActivity : ComponentActivity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, dp(10))
+            setPadding(0, dp(12), 0, dp(12))
         }
         row.addView(
-            label(title, 15f, 400, TEXT).apply { setLineSpacing(0f, 1.12f) },
+            label(title, 14f, 400, TEXT).apply { setLineSpacing(0f, 1.15f) },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) },
         )
         row.addView(
@@ -1170,22 +1176,22 @@ class StartActivity : ComponentActivity() {
 
     private fun pill(value: String, style: Pill, action: () -> Unit): View {
         val height = if (style == Pill.Tinted) 40 else 48
-        return label(value, if (style == Pill.Tinted) 13f else 15f, 600, if (style == Pill.Primary) Color.BLACK else TEXT).apply {
+        return label(value, if (style == Pill.Tinted) 13f else 15f, 500, if (style == Pill.Primary) BG_DEEP else TEXT).apply {
             gravity = Gravity.CENTER
             minHeight = dp(height)
-            setPadding(dp(10), 0, dp(10), 0)
+            setPadding(dp(12), 0, dp(12), 0)
             val shape = GradientDrawable().apply {
-                cornerRadius = dp(height / 2).toFloat()
+                cornerRadius = dp(if (style == Pill.Tinted) 8 else 10).toFloat()
                 setColor(
                     when (style) {
-                        Pill.Primary -> Color.WHITE
+                        Pill.Primary -> TEXT
                         Pill.Secondary -> CARD
                         Pill.Tinted -> FIELD
                     },
                 )
                 if (style != Pill.Primary) setStroke(maxOf(1, dp(1) / 2), HAIRLINE)
             }
-            val ripple = if (style == Pill.Primary) 0x29000000 else 0x24FFFFFF
+            val ripple = if (style == Pill.Primary) 0x24000000 else 0x1FFFFFFF
             background = RippleDrawable(ColorStateList.valueOf(ripple), shape, null)
             isClickable = true
             isFocusable = true
@@ -1199,7 +1205,7 @@ class StartActivity : ComponentActivity() {
         typeface = resources.getFont(R.font.inter)
         fontVariationSettings = "'wght' $weight"
         setTextColor(color)
-        setLineSpacing(0f, 1.12f)
+        setLineSpacing(0f, 1.15f)
     }
 
     private fun params(top: Int = 0, bottom: Int = 0) =
@@ -1208,16 +1214,20 @@ class StartActivity : ComponentActivity() {
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
     private companion object {
-        val TEXT = 0xFFFFFFFF.toInt()
-        val TEXT_2 = 0xFF98989F.toInt()
-        val TEXT_3 = 0xFF8E8E93.toInt()
-        val CARD = 0xFF141416.toInt()
-        val FIELD = 0xFF222226.toInt()
-        val FIELD_ACTIVE = 0xFF2C2C32.toInt()
-        val SEPARATOR = 0x1AFFFFFF
-        val HAIRLINE = 0x14FFFFFF
-        val GOOD = 0xFF34C759.toInt()
-        val WARN = 0xFFFFB340.toInt()
+        val BG_DEEP = 0xFF0F0F10.toInt()
+        val BG = 0xFF141415.toInt()
+        val SURFACE_DEEP = 0xFF0F0F10.toInt()
+        val CARD = 0xFF19191B.toInt()
+        val FIELD = 0xFF232325.toInt()
+        val FIELD_ACTIVE = 0xFF2C2C2E.toInt()
+        val TEXT = 0xFFEDEDED.toInt()
+        val TEXT_2 = 0xFFA1A1A6.toInt()
+        val TEXT_3 = 0xFF85858B.toInt()
+        val HAIRLINE = 0x14EDEDED
+        val HAIRLINE_STRONG = 0x24EDEDED
+        val GOOD = 0xFF4CC38A.toInt()
+        val WARN = 0xFFE5A93B.toInt()
         val MUTED_DOT = 0xFF55555C.toInt()
+        val EASE_OUT = PathInterpolator(0.22f, 1f, 0.36f, 1f)
     }
 }
