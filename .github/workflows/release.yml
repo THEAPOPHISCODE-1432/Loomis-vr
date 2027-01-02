@@ -110,13 +110,18 @@ jobs:
             echo "- \`$WIN_NAME\` ($WIN_SIZE bytes): \`$WIN_SHA\`"
           } > out/notes.md
 
+          echo "=== DIAG ==="
+          curl -sS -D - -o /tmp/rel_resp.json -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$REPO/releases" \
+            -d "$(jq -nc --arg tag "$TAG" --arg name "$TITLE" --arg body "$(cat out/notes.md)" '{tag_name:$tag,name:$name,body:$body}')" \
+            | grep -iE '^(HTTP/|x-accepted-github-permissions:|x-oauth-scopes:|x-github-)' || true
+          cat /tmp/rel_resp.json | head -c 600
+          echo ""
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" "out/$APK_NAME" "out/$WIN_NAME" -R "$REPO" --clobber
             gh release edit "$TAG" -R "$REPO" --title "$TITLE" --notes-file out/notes.md
           else
-            gh release create "$TAG" "out/$APK_NAME" "out/$WIN_NAME" \
-              -R "$REPO" \
-              --target "$HEAD_SHA" \
-              --title "$TITLE" \
-              --notes-file out/notes.md
+            exit 1
           fi
