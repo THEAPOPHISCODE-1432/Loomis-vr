@@ -86,13 +86,16 @@ class CameraFeed(
         pinch.setRecoveryFrames(next.recoveryHoldFrames, (next.recoveryHoldFrames + 6).coerceAtMost(30))
         pinch2?.setRecoveryFrames(next.recoveryHoldFrames, (next.recoveryHoldFrames + 6).coerceAtMost(30))
         val threshChanged =
-            kotlin.math.abs(prev.minDetectionConfidence - next.minDetectionConfidence) > 0.04f ||
-                kotlin.math.abs(prev.minPresenceConfidence - next.minPresenceConfidence) > 0.04f ||
-                kotlin.math.abs(prev.minTrackingConfidence - next.minTrackingConfidence) > 0.04f
+            kotlin.math.abs(prev.minDetectionConfidence - next.minDetectionConfidence) >= 0.08f ||
+                kotlin.math.abs(prev.minPresenceConfidence - next.minPresenceConfidence) >= 0.08f ||
+                kotlin.math.abs(prev.minTrackingConfidence - next.minTrackingConfidence) >= 0.08f
         if (threshChanged) {
             worker.execute {
                 landmarker?.close()
                 landmarker = null
+                lastVideoTsMs = 0L
+                consecutiveErrors = 0
+                handsFailed = false
             }
         }
     }
@@ -183,6 +186,8 @@ class CameraFeed(
     private var external: Bitmap? = null
     private var handBitmap: Bitmap? = null
     private var handsFailed = false
+    private var lastVideoTsMs = 0L
+    private var consecutiveErrors = 0
     private var statFrames = 0
     private var statHands = 0
     private var statSince = 0L
@@ -479,7 +484,7 @@ class CameraFeed(
                         ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { external = it }
                     handPixels!!.rewind()
                     bitmap.copyPixelsFromBuffer(handPixels!!)
-                    detect(bitmap) { x, y, out, i ->
+                    detect(bitmap, flipImage = flip) { x, y, out, i ->
                         val u = if (flip) 1 - x else x
                         val v = if (flip) 1 - y else y
                         val s = if (flip) -1f else 1f
@@ -505,7 +510,7 @@ class CameraFeed(
         }
     }
 
-    private fun detect(source: Bitmap, project: (Float, Float, FloatArray, Int) -> Unit) {
+    private fun detect(source: Bitmap, flipImage: Boolean = false, project: (Float, Float, FloatArray, Int) -> Unit) {
         val now = SystemClock.uptimeMillis()
         lastDetect = now
         if (handsFailed) return
@@ -514,41 +519,52 @@ class CameraFeed(
             (small ?: Bitmap.createBitmap(DETECT_W, DETECT_H, Bitmap.Config.ARGB_8888).also { small = it }).also {
                 Canvas(it).drawBitmap(source, null, Rect(0, 0, DETECT_W, DETECT_H), paint)
             }
-        // Optional lightweight low-light gamma boost (sampled every 6th frame so overhead stays minimal).
-        if (handConfig.lowLightBoost) {
-            val w = target.width
-            val h = target.height
-            val buf = lumaScratch?.takeIf { it.size == w * h } ?: IntArray(w * h).also { lumaScratch = it }
-            if (lumaCheckFrame++ % 6 == 0) {
-                target.getPixels(buf, 0, w, 0, 0, w, h)
-                val luma = HandKinematics.estimateLuma(buf, step = 48)
-                lastAvgLuma = luma
-                val gamma = HandKinematics.recommendedGamma(luma)
-                activeGammaLut = if (gamma < 0.99f) HandKinematics.buildGammaLut(gamma) else null
-            }
-            val lut = activeGammaLut
-            if (lut != null) {
-                val dst = small?.takeIf { it.width == w && it.height == h && it.isMutable }
-                    ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { small = it }
-                if (lumaCheckFrame % 6 != 1) target.getPixels(buf, 0, w, 0, 0, w, h)
-                HandKinematics.applyLutInPlace(buf, lut)
-                dst.setPixels(buf, 0, w, 0, 0, w, h)
-                target = dst
-            }
+        // Optional low-light gamma boost: only runs when opted-in AND scene is genuinely dim (< 42 luma).
+        if (handConfig.lowLightBoost && target.config == Bitmap.Config.ARGB_8888) {
+            runCatching {
+                val w = target.width
+                val h = target.height
+                val buf = lumaScratch?.takeIf { it.size == w * h } ?: IntArray(w * h).also { lumaScratch = it }
+                if (lumaCheckFrame++ % 10 == 0) {
+                    target.getPixels(buf, 0, w, 0, 0, w, h)
+                    val luma = HandKinematics.estimateLuma(buf, step = 64)
+                    lastAvgLuma = luma
+                    activeGammaLut = if (luma < 42f) HandKinematics.buildGammaLut(0.68f) else null
+                }
+                val lut = activeGammaLut
+                if (lut != null) {
+                    val dst = small?.takeIf { it.width == w && it.height == h && it.isMutable }
+                        ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { small = it }
+                    target.getPixels(buf, 0, w, 0, 0, w, h)
+                    HandKinematics.applyLutInPlace(buf, lut)
+                    dst.setPixels(buf, 0, w, 0, 0, w, h)
+                    target = dst
+                }
+            }.onFailure { Log.w("Loomis", "low-light boost skipped", it) }
         }
         try {
-            val detector = landmarker ?: create().also { landmarker = it }
-            handle(detector.detectForVideo(BitmapImageBuilder(target).build(), now), project)
+            val detector = landmarker ?: create().also { landmarker = it; lastVideoTsMs = 0L }
+            // MediaPipe RunningMode.VIDEO strictly requires monotonically increasing timestamps.
+            val mpTs = maxOf(now, lastVideoTsMs + 1L)
+            lastVideoTsMs = mpTs
+            handle(detector.detectForVideo(BitmapImageBuilder(target).build(), mpTs), flipImage, project)
+            consecutiveErrors = 0
         } catch (e: Exception) {
-            Log.e("Loomis", "hand tracking", e)
-            handsFailed = true
-            onError("Couldn't start hand tracking")
+            Log.e("Loomis", "hand tracking error (${consecutiveErrors + 1})", e)
+            if (++consecutiveErrors >= 5) {
+                handsFailed = true
+                onError("Hand tracking paused after repeated errors")
+            } else {
+                runCatching { landmarker?.close() }
+                landmarker = null
+                lastVideoTsMs = 0L
+            }
         }
     }
 
     private var lastPalm = 0f
 
-    private fun handle(result: HandLandmarkerResult, project: (Float, Float, FloatArray, Int) -> Unit) {
+    private fun handle(result: HandLandmarkerResult, flipImage: Boolean, project: (Float, Float, FloatArray, Int) -> Unit) {
         statFrames++
         val count = result.landmarks().size.coerceAtMost(result.worldLandmarks().size)
         if (count == 0) {
@@ -598,8 +614,9 @@ class CameraFeed(
             if (onLandmarks != null || handFrameSink != null) {
                 val flat = FloatArray(42)
                 for (j in 0 until 21.coerceAtMost(hand.size)) {
-                    flat[j * 2] = hand[j].x()
-                    flat[j * 2 + 1] = hand[j].y()
+                    // Keep landmark coordinates upright in ROTATION_270 ARCore mode so vertical poses & swipes match view.
+                    flat[j * 2] = if (flipImage) 1f - hand[j].x() else hand[j].x()
+                    flat[j * 2 + 1] = if (flipImage) 1f - hand[j].y() else hand[j].y()
                 }
                 if (index == 0) onLandmarks?.invoke(flat)
                 handFrameSink?.invoke(HandFrame(side, confidence, flat, tips.copyOf(), gap, depth, palm, nowMs))

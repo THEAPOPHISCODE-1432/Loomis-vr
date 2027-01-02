@@ -72,11 +72,14 @@ class StartActivity : ComponentActivity() {
     private lateinit var statusStrip: LinearLayout
 
     private var activeTab = DashTab.OVERVIEW
-    private var aiModelStatus: String? = null
-    private var aiProgressPct: Int? = null
-    private var aiActiveDownloadId: String? = null
-    private var aiTestReply: String? = null
-    private var aiTestBusy = false
+    @Volatile private var aiModelStatus: String? = null
+    @Volatile private var aiProgressPct: Int? = null
+    @Volatile private var aiActiveDownloadId: String? = null
+    @Volatile private var aiTestReply: String? = null
+    @Volatile private var aiTestBusy = false
+    @Volatile private var cachedHwText: String = "Checking device..."
+    private var liveProgressBar: ProgressBar? = null
+    private var liveProgressLabel: TextView? = null
     private var profileStatus: String? = null
     private var statusMessage: String? = null
     private val aiExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
@@ -134,7 +137,7 @@ class StartActivity : ComponentActivity() {
                         if (pct % 5 == 0 || pct == 100) {
                             aiProgressPct = pct
                             aiModelStatus = "Importing $name ($pct%)"
-                            runOnUiThread(::render)
+                            runOnUiThread(::updateAiProgressUi)
                         }
                     }
                     prefs.aiLocalModelPath = file.absolutePath
@@ -297,13 +300,21 @@ class StartActivity : ComponentActivity() {
         Shizuku.addBinderDeadListener(binderDead)
         Shizuku.addRequestPermissionResultListener(permission)
 
+        // Probe Snapdragon backend off the UI thread so renderAi() never triggers synchronous dlopen.
+        aiExecutor.execute {
+            cachedHwText = runCatching { SnapdragonMonitor(this).formatSummary(ThermalGuard.Level.COOL) }
+                .getOrDefault("Android device")
+            runOnUiThread { if (activeTab == DashTab.AI) render() }
+        }
         // Automatically unpack a preloaded bundled GGUF model (e.g., Qwen3 0.6B Q4_K_M) in the background on first launch.
         if (prefs.aiLocalModelPath.isEmpty() || !File(prefs.aiLocalModelPath).isFile) {
             aiExecutor.execute {
                 val unpacked = LocalModelManager.ensureBundledModel(this, prefs) { p ->
                     aiProgressPct = if (p.done || p.error != null) null else p.percent
                     aiModelStatus = p.error ?: p.message
-                    runOnUiThread(::render)
+                    runOnUiThread {
+                        if (p.done || p.error != null) render() else updateAiProgressUi()
+                    }
                 }
                 if (unpacked != null) {
                     aiProgressPct = null
@@ -337,13 +348,36 @@ class StartActivity : ComponentActivity() {
 
     private fun selectTab(tab: DashTab) {
         if (tab == activeTab) return
-        savePc?.invoke()
+        if (activeTab == DashTab.OVERVIEW) {
+            savePc?.invoke()
+            savePc = null
+        }
         activeTab = tab
         render()
         scroll.scrollTo(0, 0)
     }
 
+    /** Updates progress label and bar in place so typing in EditText fields is never interrupted. */
+    private fun updateAiProgressUi() {
+        val bar = liveProgressBar
+        val lbl = liveProgressLabel
+        val pct = aiProgressPct
+        if (lbl != null) {
+            val txt = aiModelStatus.orEmpty()
+            lbl.text = txt
+            lbl.visibility = if (txt.isEmpty()) View.GONE else View.VISIBLE
+        }
+        if (bar != null && pct != null) {
+            bar.visibility = View.VISIBLE
+            bar.progress = pct.coerceIn(0, 100)
+        } else if (bar != null) {
+            bar.visibility = View.GONE
+        }
+    }
+
     private fun render() {
+        liveProgressBar = null
+        liveProgressLabel = null
         renderStatusStrip()
         renderTabBar()
         list.removeAllViews()
@@ -542,25 +576,28 @@ class StartActivity : ComponentActivity() {
     }
 
     private fun renderAi() {
-        val hwText = SnapdragonMonitor(this).formatSummary(ThermalGuard.Level.COOL)
+        val hwText = cachedHwText
         val freeMb = LocalModelManager.freeSpaceMb(this)
 
         card("Local AI model manager") {
             addView(body("Qwen3 0.6B is preloaded in default builds and unpacks once on first launch. Upgrade to Qwen3 1.7B for stronger reasoning on 8 GB Snapdragon phones."))
             addView(label("$hwText · ${freeMb} MB storage free", 12f, 500, TEXT_3).apply { setPadding(0, 0, 0, dp(10)) })
 
-            aiModelStatus?.let { msg ->
-                addView(label(msg, 13f, 500, TEXT).apply { setPadding(0, 0, 0, dp(6)) })
+            val progLbl = label(aiModelStatus.orEmpty(), 13f, 500, TEXT).apply {
+                setPadding(0, 0, 0, dp(6))
+                visibility = if (aiModelStatus.isNullOrEmpty()) View.GONE else View.VISIBLE
             }
-            aiProgressPct?.let { pct ->
-                val bar = ProgressBar(this@StartActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
-                    max = 100
-                    progress = pct.coerceIn(0, 100)
-                    progressTintList = ColorStateList.valueOf(accentColorInt())
-                    progressBackgroundTintList = ColorStateList.valueOf(FIELD)
-                }
-                addView(bar, params(bottom = 10))
+            liveProgressLabel = progLbl
+            addView(progLbl)
+            val bar = ProgressBar(this@StartActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progress = (aiProgressPct ?: 0).coerceIn(0, 100)
+                visibility = if (aiProgressPct != null) View.VISIBLE else View.GONE
+                progressTintList = ColorStateList.valueOf(accentColorInt())
+                progressBackgroundTintList = ColorStateList.valueOf(FIELD)
             }
+            liveProgressBar = bar
+            addView(bar, params(bottom = 10))
 
             LocalModelCatalog.ALL.forEach { spec ->
                 val installed = LocalModelManager.installedFile(this@StartActivity, spec)
@@ -699,7 +736,9 @@ class StartActivity : ComponentActivity() {
             LocalModelManager.downloadModel(this, spec, prefs) { p ->
                 aiProgressPct = if (p.done || p.error != null) null else p.percent
                 aiModelStatus = p.error ?: p.message
-                runOnUiThread(::render)
+                runOnUiThread {
+                    if (p.done || p.error != null) render() else updateAiProgressUi()
+                }
             }
             aiActiveDownloadId = null
             runOnUiThread(::render)

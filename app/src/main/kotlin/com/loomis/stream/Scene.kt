@@ -232,12 +232,18 @@ class Scene(
     private val twoHand = TwoHandTransform()
     private val customGestures = CustomGestureClassifier()
     val gestureRegistry = GestureRegistry()
+    private val gestureLeft = GestureRegistry()
     private val tipFilter = OneEuroFilter2D()
     private val filteredTipScratch = FloatArray(2)
+    @Volatile private var handSampleDirty = false
+    private var lastHandSampleMs = 0L
     private var handLeftFrame: HandFrame? = null
     private var handRightFrame: HandFrame? = null
     private var handLeftSeenAt = 0L
     private var handRightSeenAt = 0L
+    private var cachedAiReady = false
+    private var cachedPadOn = false
+    private var cachedProfileTag = ""
     private var gestureEditIdx = 0
     private var buttonEditIdx = 0
     private var interactionProfiles: MutableList<InteractionProfile> = mutableListOf()
@@ -384,7 +390,19 @@ class Scene(
         gestureRegistry.cooldownMs = prefs.gestureCooldownMs.toLong()
         gestureRegistry.minConfidence = hc.gestureMinConfidence
         gestureRegistry.sensitivity = prefs.gestureSensitivityPct / 100f
+        gestureLeft.holdMs = gestureRegistry.holdMs
+        gestureLeft.cooldownMs = gestureRegistry.cooldownMs
+        gestureLeft.minConfidence = gestureRegistry.minConfidence
+        gestureLeft.sensitivity = gestureRegistry.sensitivity
+        syncGestureMaps()
         host.gestureParamsChanged()
+    }
+
+    private fun syncGestureMaps() {
+        gestureLeft.bindings.clear()
+        gestureLeft.bindings.putAll(gestureRegistry.bindings)
+        gestureLeft.templates.clear()
+        gestureLeft.templates.putAll(gestureRegistry.templates)
     }
 
     private fun loadInteractionProfiles() {
@@ -480,6 +498,7 @@ class Scene(
         gestureRegistry.bindings.putAll(p.gestureBindings)
         gestureRegistry.templates.clear()
         p.gestureTemplates.forEach { gestureRegistry.templates[it.slot] = it }
+        syncGestureMaps()
         val mode = WindowAnchorMode.entries[prefs.windowAnchorMode.coerceIn(0, WindowAnchorMode.entries.lastIndex)]
         val border = BorderStyle.entries[prefs.windowBorderStyle.coerceIn(0, BorderStyle.entries.lastIndex)]
         windows.forEach { it.anchorMode = mode; it.borderStyle = border }
@@ -626,27 +645,43 @@ class Scene(
         if (!prefs.aiCustomGestures && !gestureRegistry.isRecording) return
         if (scanning) return
         val wasRecording = gestureRegistry.isRecording
-        if (frame.side == HandSide.LEFT) { handLeftFrame = frame; handLeftSeenAt = frame.timestampMs }
-        else { handRightFrame = frame; handRightSeenAt = frame.timestampMs }
-
-        val ev = gestureRegistry.update(frame)
-        if (wasRecording && !gestureRegistry.isRecording) {
-            persistProfiles()
-            toast("Saved custom gesture template")
-            if (homeVisible) buildHome()
+        if (wasRecording) {
+            gestureRegistry.update(frame)
+            if (!gestureRegistry.isRecording) {
+                syncGestureMaps()
+                persistProfiles()
+                toast("Saved custom gesture template")
+                if (homeVisible) buildHome()
+            }
             return
         }
+        // Ignore gestures while pinching, dragging, typing on the keyboard, or interacting with the wrist menu.
+        if (handPressed || hand2Pressed || isDown || kb.visible || wrist.visible) {
+            gestureRegistry.reset()
+            gestureLeft.reset()
+            return
+        }
+        val ev = if (frame.side == HandSide.LEFT) {
+            handLeftFrame = frame; handLeftSeenAt = frame.timestampMs
+            gestureLeft.update(frame)
+        } else {
+            handRightFrame = frame; handRightSeenAt = frame.timestampMs
+            gestureRegistry.update(frame)
+        }
         if (ev != null && ev.action != VrInputAction.NONE) {
-            toast("Gesture: ${ev.type.label} → ${ev.action.label}")
+            toast("Gesture: ${ev.type.label} -> ${ev.action.label}")
             executeInputAction(ev.action, down = true)
             return
         }
         val lf = handLeftFrame
         val rf = handRightFrame
-        if (lf != null && rf != null && kotlin.math.abs(frame.timestampMs - handLeftSeenAt) < 180L && kotlin.math.abs(frame.timestampMs - handRightSeenAt) < 180L) {
+        if (lf != null && rf != null && kotlin.math.abs(lf.timestampMs - rf.timestampMs) < 180L &&
+            kotlin.math.abs(frame.timestampMs - lf.timestampMs) < 250L &&
+            kotlin.math.abs(frame.timestampMs - rf.timestampMs) < 250L
+        ) {
             val two = gestureRegistry.updateTwoHands(lf, rf)
             if (two != null && two.action != VrInputAction.NONE) {
-                toast("Two-hand: ${two.type.label} → ${two.action.label}")
+                toast("Two-hand: ${two.type.label} -> ${two.action.label}")
                 executeInputAction(two.action, down = true)
             }
         }
@@ -950,6 +985,7 @@ class Scene(
         is VrCommand.MediaAction -> { host.mediaAction(cmd.action).ifEmpty { cmd.action.label } }
         is VrCommand.SetGestureAction -> {
             gestureRegistry.setAction(cmd.gesture, cmd.action)
+            syncGestureMaps()
             persistProfiles()
             "Mapped ${cmd.gesture.label} to ${cmd.action.label}"
         }
@@ -1303,6 +1339,7 @@ class Scene(
                 stepper("Action", curAct.label) {
                     val next = (curAct.ordinal + it + actions.size) % actions.size
                     gestureRegistry.setAction(g, actions[next])
+                    syncGestureMaps()
                     persistProfiles()
                 }
                 val slot = when {
@@ -1826,13 +1863,17 @@ class Scene(
         if (now >= statusClockAt) {
             statusClock = clockFormat.format(Date(now))
             statusClockAt = now + 1000L
+            // Poll AI/controller state at 1 Hz instead of 60 Hz to avoid GL-thread allocations & IPC stalls.
+            cachedAiReady = host.aiSnapshot().localLoaded
+            cachedPadOn = !host.controllerStatus().startsWith("No ")
+            cachedProfileTag = interactionProfiles.firstOrNull { it.id == prefs.activeProfileId }?.name.orEmpty()
         }
         val hand = if (room.active && !room.tracked) 1 else if (!prefs.hands) 0 else if (handSeen) 2 else 3
         // A silent room search runs in the background: the pill just says "Finding room", nothing pops up.
         val finding = locating && room.active && !room.mapLocked
-        val aiReady = host.aiSnapshot().localLoaded
-        val padOn = !host.controllerStatus().startsWith("No ")
-        val profileTag = interactionProfiles.firstOrNull { it.id == prefs.activeProfileId }?.name ?: ""
+        val aiReady = cachedAiReady
+        val padOn = cachedPadOn
+        val profileTag = cachedProfileTag
         val key = hand.toLong() or (windows.size.toLong() shl 3) or (thermal.batteryPercent.toLong() shl 9) or
             (thermal.batteryTemp.toInt().toLong() shl 23) or (if (prefs.hands || room.active) 1L shl 40 else 0L) or
             (if (finding) 1L shl 41 else 0L) or (if (aiReady) 1L shl 42 else 0L) or (if (padOn) 1L shl 43 else 0L) or
@@ -2880,14 +2921,18 @@ class Scene(
             handFresh = true
             return
         }
+        val finger = kb.wantsTouch && !handPressed && !headGaze && !gazeTyping
         if (handFresh) {
             tipTarget.copyInto(tips)
-            tipFilter.snap(tipTarget[2], tipTarget[3])
+            val sx = if (finger) tipTarget[2] else (tipTarget[0] + tipTarget[2]) * 0.5f
+            val sy = if (finger) tipTarget[3] else (tipTarget[1] + tipTarget[3]) * 0.5f
+            tipFilter.snap(sx, sy)
+            filteredTipScratch[0] = sx
+            filteredTipScratch[1] = sy
+            handSampleDirty = false
+            lastHandSampleMs = SystemClock.uptimeMillis()
             handFresh = false
         }
-        // With the keyboard shown the pointer follows the index fingertip, so keys can be touched directly;
-        // otherwise it sits between the thumb and index fingertips, which is where a pinch happens.
-        val finger = kb.wantsTouch && !handPressed && !headGaze && !gazeTyping
         for (i in 0 until 10 step 2) {
             val dx = tipTarget[i] - tips[i]
             val dy = tipTarget[i + 1] - tips[i + 1]
@@ -2896,12 +2941,19 @@ class Scene(
             tips[i] += dx * k
             tips[i + 1] += dy * k
         }
-        val rawHx = if (finger) tipTarget[2] else (tipTarget[0] + tipTarget[2]) / 2
-        val rawHy = if (finger) tipTarget[3] else (tipTarget[1] + tipTarget[3]) / 2
-        // Adaptive One Euro filter keeps steady aim jitter-free while snapping cleanly during rapid motion.
-        tipFilter.filter(rawHx, rawHy, dt, filteredTipScratch)
-        handNow[0] = filteredTipScratch[0]
-        handNow[1] = filteredTipScratch[1]
+        // Feed the One Euro filter strictly on new camera samples using real camera dt (prevents 60Hz stutter).
+        if (handSampleDirty) {
+            handSampleDirty = false
+            val sampleNow = SystemClock.uptimeMillis()
+            val sampleDt = if (lastHandSampleMs > 0L) ((sampleNow - lastHandSampleMs) * 0.001f).coerceIn(0.01f, 0.15f) else 0.033f
+            lastHandSampleMs = sampleNow
+            val rawHx = if (finger) tipTarget[2] else (tipTarget[0] + tipTarget[2]) * 0.5f
+            val rawHy = if (finger) tipTarget[3] else (tipTarget[1] + tipTarget[3]) * 0.5f
+            tipFilter.filter(rawHx, rawHy, sampleDt, filteredTipScratch)
+        }
+        val follow = 1f - exp(-dt * (if (finger) 26f else 18f))
+        handNow[0] += (filteredTipScratch[0] - handNow[0]) * follow
+        handNow[1] += (filteredTipScratch[1] - handNow[1]) * follow
         val now = SystemClock.uptimeMillis()
         if (!handPressed) {
             if (closeness < 0.55f) {
@@ -2975,6 +3027,7 @@ class Scene(
 
     fun handAt(points: FloatArray, close: Float, depth: Float, palm: Float = 0f) {
         points.copyInto(tipTarget)
+        handSampleDirty = true
         closeness = close
         // If an open palm faces the user for a moment, the wrist menu opens.
         val now = SystemClock.uptimeMillis()
@@ -3817,7 +3870,7 @@ class Scene(
         // While typing by gaze the hand is ignored: no fingertip marks, no pinch ring, only the gaze dot (and the
         // dwell ring when gaze-to-select is on).
         val handRing = handSeen && !gazeTyping
-        val gHold = if (handRing) gestureRegistry.holdProgress else 0f
+        val gHold = if (handRing) maxOf(gestureRegistry.holdProgress, gestureLeft.holdProgress) else 0f
         val ring = if (gHold > 0.08f) gHold else if (handRing) closeness.coerceAtLeast(0.01f) else if (dwell > 0.12f) dwell else 0f
         if (ring > 0f) {
             glUniform1i(quad["uMode"], Shaders.RING)

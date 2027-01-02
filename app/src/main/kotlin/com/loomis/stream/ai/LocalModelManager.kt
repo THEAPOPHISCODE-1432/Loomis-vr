@@ -18,6 +18,7 @@ object LocalModelManager {
     private const val TAG = "LoomisModelMgr"
     private const val MIN_HEADROOM_BYTES = 256L * 1024L * 1024L
     private val cancelFlag = AtomicBoolean(false)
+    private val extractLock = Any()
 
     data class Progress(
         val spec: LocalModelSpec,
@@ -60,13 +61,13 @@ object LocalModelManager {
         context: Context,
         prefs: Prefs,
         onProgress: (Progress) -> Unit = {},
-    ): File? {
+    ): File? = synchronized(extractLock) {
         // Keep existing valid user model untouched.
         if (prefs.aiLocalModelPath.isNotEmpty() && File(prefs.aiLocalModelPath).isFile) {
-            return File(prefs.aiLocalModelPath)
+            return@synchronized File(prefs.aiLocalModelPath)
         }
         val assets = bundledAssets(context)
-        if (assets.isEmpty()) return null
+        if (assets.isEmpty()) return@synchronized null
         val fileName = assets.first()
         val spec = LocalModelCatalog.byFileName(fileName) ?: LocalModelSpec(
             id = fileName,
@@ -83,16 +84,17 @@ object LocalModelManager {
         if (dest.isFile && dest.length() > 1024L * 1024L && (spec.sizeBytes <= 0L || dest.length() == spec.sizeBytes)) {
             prefs.aiLocalModelPath = dest.absolutePath
             prefs.aiLocalModelName = dest.name
-            return dest
+            return@synchronized dest
         }
         val needBytes = if (spec.sizeBytes > 0L) spec.sizeBytes + MIN_HEADROOM_BYTES else MIN_HEADROOM_BYTES
         if (dir.usableSpace < needBytes) {
             onProgress(Progress(spec, 0, "Not enough storage", error = "Free at least ${LocalModelCatalog.formatBytes(needBytes)} to unpack ${spec.displayName}"))
-            return null
+            return@synchronized null
         }
         val tmp = File(dir, "$fileName.part")
-        return try {
+        try {
             val total = spec.sizeBytes
+            var lastEmitMs = 0L
             context.applicationContext.assets.open("models/$fileName").use { input ->
                 tmp.outputStream().use { out ->
                     val buf = ByteArray(256 * 1024)
@@ -105,8 +107,10 @@ object LocalModelManager {
                         copied += n
                         if (total > 0L) {
                             val pct = ((copied * 100L) / total).toInt().coerceIn(0, 99)
-                            if (pct != lastPct) {
+                            val now = System.currentTimeMillis()
+                            if (pct != lastPct && (now - lastEmitMs >= 350L || pct >= 99)) {
                                 lastPct = pct
+                                lastEmitMs = now
                                 onProgress(Progress(spec, pct, "Unpacking preloaded ${spec.displayName} ($pct%)…"))
                             }
                         }

@@ -122,7 +122,7 @@ class Prefs(context: Context) {
     var defaultDistanceCm by int("defaultDistanceCm", 200, 110..450)
     var windowAnchorMode by int("windowAnchorMode", 0, 0..2)
     var motionSensitivityPct by int("motionSensitivityPct", 100, 40..180)
-    var handLowLightBoost by bool("handLowLightBoost", true)
+    var handLowLightBoost by bool("handLowLightBoost", false)
     var handPinchBiasPct by int("handPinchBiasPct", 100, 75..135)
     var handMinConfPct by int("handMinConfPct", 40, 20..85)
     var handSmoothCutoffPct by int("handSmoothCutoffPct", 160, 30..800)
@@ -147,7 +147,7 @@ class Prefs(context: Context) {
             minDetectionConfidence = handMinConfPct / 100f,
             minPresenceConfidence = (handMinConfPct - 5).coerceAtLeast(20) / 100f,
             minTrackingConfidence = (handMinConfPct - 5).coerceAtLeast(20) / 100f,
-            gestureMinConfidence = (handMinConfPct + 5).coerceAtMost(90) / 100f,
+            gestureMinConfidence = (handMinConfPct - 10).coerceIn(20, 80) / 100f,
             oneEuroMinCutoff = handSmoothCutoffPct / 100f,
             oneEuroBeta = handSmoothBetaPct / 100f,
             lowLightBoost = handLowLightBoost,

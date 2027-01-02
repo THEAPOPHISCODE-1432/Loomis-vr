@@ -81,10 +81,10 @@ data class HandTrackingConfig(
     val minDetectionConfidence: Float = 0.40f,
     val minPresenceConfidence: Float = 0.35f,
     val minTrackingConfidence: Float = 0.35f,
-    val gestureMinConfidence: Float = 0.45f,
+    val gestureMinConfidence: Float = 0.25f,
     val oneEuroMinCutoff: Float = OneEuroFilter.DEFAULT_MIN_CUTOFF,
     val oneEuroBeta: Float = OneEuroFilter.DEFAULT_BETA,
-    val lowLightBoost: Boolean = true,
+    val lowLightBoost: Boolean = false,
     val pinchScaleBias: Float = 1.0f,
     val recoveryHoldFrames: Int = 10,
 ) {

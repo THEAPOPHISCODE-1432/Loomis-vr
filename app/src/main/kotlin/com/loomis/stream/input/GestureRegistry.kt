@@ -115,7 +115,7 @@ class GestureRegistry(
     var holdMs: Long = 520L,
     var longHoldMs: Long = 1350L,
     var cooldownMs: Long = 1500L,
-    var minConfidence: Float = 0.45f,
+    var minConfidence: Float = 0.25f,
     var sensitivity: Float = 1.0f,
 ) {
     val bindings: MutableMap<GestureType, VrInputAction> = defaultBindings().toMutableMap()
@@ -439,21 +439,23 @@ class GestureRegistry(
         const val RECORD_FRAMES = 12
 
         fun defaultBindings(): Map<GestureType, VrInputAction> = linkedMapOf(
+            // Conservative defaults: only deliberate, unambiguous poses fire out of the box
+            // so aiming, pinching, typing, and moving your hand never trigger accidental actions.
             GestureType.PEACE_SIGN to VrInputAction.VOICE_AI,
-            GestureType.FIST to VrInputAction.CLOSE_WINDOW,
-            GestureType.LONG_HOLD_FIST to VrInputAction.HOME,
+            GestureType.FIST to VrInputAction.NONE,
+            GestureType.LONG_HOLD_FIST to VrInputAction.CLOSE_WINDOW,
             GestureType.OPEN_PALM to VrInputAction.NONE,
             GestureType.LONG_HOLD_PALM to VrInputAction.RECENTER,
             GestureType.THUMBS_UP to VrInputAction.SAVE_WORKSPACE,
-            GestureType.POINTING to VrInputAction.ARRANGE_ARC,
-            GestureType.SWIPE_LEFT to VrInputAction.SWITCH_WINDOW,
-            GestureType.SWIPE_RIGHT to VrInputAction.NEXT_ENVIRONMENT,
-            GestureType.SWIPE_UP to VrInputAction.TOGGLE_KEYBOARD,
-            GestureType.SWIPE_DOWN to VrInputAction.HOME,
-            GestureType.CIRCLE_CW to VrInputAction.RESIZE_LARGER,
-            GestureType.CIRCLE_CCW to VrInputAction.RESIZE_SMALLER,
+            GestureType.POINTING to VrInputAction.NONE,
+            GestureType.SWIPE_LEFT to VrInputAction.NONE,
+            GestureType.SWIPE_RIGHT to VrInputAction.NONE,
+            GestureType.SWIPE_UP to VrInputAction.NONE,
+            GestureType.SWIPE_DOWN to VrInputAction.NONE,
+            GestureType.CIRCLE_CW to VrInputAction.NONE,
+            GestureType.CIRCLE_CCW to VrInputAction.NONE,
             GestureType.TWO_HAND_SPREAD to VrInputAction.ARRANGE_ARC,
-            GestureType.TWO_HAND_CLOSE to VrInputAction.TOGGLE_AI,
+            GestureType.TWO_HAND_CLOSE to VrInputAction.NONE,
             GestureType.TWO_HAND_FRAME to VrInputAction.TAKE_SCREENSHOT,
             GestureType.CUSTOM_1 to VrInputAction.NONE,
             GestureType.CUSTOM_2 to VrInputAction.NONE,
