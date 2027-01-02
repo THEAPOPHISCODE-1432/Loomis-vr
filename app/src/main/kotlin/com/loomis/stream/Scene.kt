@@ -2670,11 +2670,16 @@ class Scene(
      * saved room is looked for (or a room is learned for the first time), and once the room is known only while
      * the phone is still cool, so the room map keeps growing quietly. 3D points are collected regardless.
      */
+    /** True while the guided room scan panel is active. */
+    val isScanning: Boolean get() = scanning
+
     private fun syncPlaneFinding() {
-        val want = scanning || locating || (room.worldLocked && thermal.level == ThermalGuard.Level.COOL)
-        if (want != planesWanted) {
+        val want = scanning || locating || (room.worldLocked && thermal.level <= ThermalGuard.Level.WARM)
+        if (want != room.isFindingPlanes) {
             planesWanted = want
             room.findPlanes(want)
+        } else {
+            planesWanted = want
         }
     }
 
@@ -2697,25 +2702,29 @@ class Scene(
         val solid = room.scanSolid
         val enough = value >= 70 || (solid && value >= 50)
         val warn = enough && !solid
-        val key = "$value|$hint|$missing|$found|$enough|$warn|$scanConfirm"
+        val trackTag = if (!room.tracked) room.trackingIssue.ifEmpty { "Acquiring tracking…" }
+        else if (room.trackingIssue.isNotEmpty()) room.trackingIssue
+        else "Tracking OK · ${room.livePlaneCount} planes · ${room.pointCount} pts · ${room.lag}ms"
+        val key = "$value|$hint|$missing|$found|$trackTag|$enough|$warn|$scanConfirm"
         if (key != scanKey) {
             scanKey = key
             scan.rebuild {
-                scan.add(Element(0f, 0f, 1.26f, 0.62f, Shaders.GLASS).apply { radius = 0.08f; color = floatArrayOf(0f, 0f, 0f, 0.15f) })
-                label(scan, if (room.tracked) "Scan your room  ·  $value%" else "Scan your room", 0f, 0.225f, 0.05f, 700).z = 0.005f
-                label(scan, hint, 0f, 0.145f, 0.036f, 500, 33f).z = 0.005f
-                scan.add(Element(0f, 0.085f, 1.08f, 0.024f, Shaders.SOLID).apply { radius = 0.012f; color = floatArrayOf(1f, 1f, 1f, 0.2f); z = 0.004f })
+                scan.add(Element(0f, 0f, 1.26f, 0.66f, Shaders.GLASS).apply { radius = 0.08f; color = floatArrayOf(0f, 0f, 0f, 0.15f) })
+                label(scan, if (room.tracked) "Scan your room  ·  $value%" else "Scan your room", 0f, 0.245f, 0.05f, 700).z = 0.005f
+                label(scan, hint, 0f, 0.165f, 0.036f, 500, 33f).z = 0.005f
+                scan.add(Element(0f, 0.10f, 1.08f, 0.024f, Shaders.SOLID).apply { radius = 0.012f; color = floatArrayOf(1f, 1f, 1f, 0.2f); z = 0.004f })
                 val w = 1.08f * (value / 100f).coerceAtLeast(0.03f)
-                scan.add(Element(-0.54f + w / 2, 0.085f, w, 0.024f, Shaders.SOLID).apply { radius = 0.012f; z = 0.006f })
-                label(scan, found, 0f, 0.03f, 0.026f, 500, 46f, alpha = 0.85f).z = 0.005f
+                scan.add(Element(-0.54f + w / 2, 0.10f, w, 0.024f, Shaders.SOLID).apply { radius = 0.012f; z = 0.006f })
+                label(scan, trackTag, 0f, 0.048f, 0.026f, 600, 48f, alpha = if (room.tracked && room.trackingIssue.isEmpty()) 0.90f else 1f).z = 0.005f
+                label(scan, found, 0f, -0.002f, 0.025f, 500, 48f, alpha = 0.85f).z = 0.005f
                 val note = when {
                     warn && !scanConfirm -> "Still thin: scan the floor and walls so windows stay put"
                     warn -> "Room is still thin. Tap Save anyway again to keep it"
                     missing.isEmpty() -> "All main areas found"
                     else -> "Still missing: $missing"
                 }
-                label(scan, note, 0f, -0.02f, 0.026f, 500, 46f, alpha = 0.85f).z = 0.005f
-                scan.add(Element(0f, -0.14f, 0.42f, 0.10f, Shaders.SOLID).apply {
+                label(scan, note, 0f, -0.050f, 0.025f, 500, 48f, alpha = 0.82f).z = 0.005f
+                scan.add(Element(0f, -0.165f, 0.42f, 0.10f, Shaders.SOLID).apply {
                     radius = 0.05f
                     color = floatArrayOf(1f, 1f, 1f, if (enough) 0.9f else 0.22f)
                     onClick = {
@@ -2725,7 +2734,7 @@ class Scene(
                         } else finishScan(scanDoneMessage)
                     }
                 })
-                label(scan, if (!enough) "Skip for now" else if (warn) "Save anyway" else "Finish scan", 0f, -0.14f, 0.04f, 600, 22f).z = 0.008f
+                label(scan, if (!enough) "Skip for now" else if (warn) "Save anyway" else "Finish scan", 0f, -0.165f, 0.04f, 600, 22f).z = 0.008f
             }
         }
     }

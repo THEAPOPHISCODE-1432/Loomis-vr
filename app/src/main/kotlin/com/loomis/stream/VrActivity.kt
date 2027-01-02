@@ -795,7 +795,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         // Once per frame: where the camera picture is drawn for this head pose (timewarp with a smoothly gliding edge).
         s.environment.cameraWarp(headM)
         motion = max(head.turnRate, motion - dt * 2.5f)
-        if (room.active && room.stalledFor > STALL_MS) recoverRoom(s)
+        if (room.active && room.stalledFor > (if (s.isScanning) SCAN_STALL_MS else STALL_MS)) recoverRoom(s)
         // Look-to-type (gaze on the keyboard, headset mode): hand tracking pauses while typing, so the pointer is not
         // pulled by the hand and the phone skips the hand model's work.
         camera.handsPaused = s.lookTyping
@@ -878,7 +878,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         roomRestarts.addLast(now)
         room.pause()
         if (roomRestarts.size < 3 && room.resume()) {
-            android.util.Log.w("Loomis", "room tracking stalled (${room.stalledFor} ms), restarted")
+            android.util.Log.w("Loomis", "room tracking stalled (${room.stalledFor} ms, issue=${room.trackingIssue}), restarted")
             return
         }
         android.util.Log.w("Loomis", "room tracking keeps stalling, switching to simple mode")
@@ -1097,7 +1097,8 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         const val MONO_FOV = 66f
         const val NEAR = 0.05f
         const val MESH = 32
-        const val STALL_MS = 1500L
+        const val STALL_MS = 3500L
+        const val SCAN_STALL_MS = 6500L
         /** Demo video: 70 degrees horizontal, 16:9 (same as the camera's sharp field of view). */
         const val DEMO_TAN_X = 0.7002f
         const val DEMO_TAN_Y = 0.3939f

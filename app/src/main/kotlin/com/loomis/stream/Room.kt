@@ -147,9 +147,16 @@ class Room(private val context: Context) {
         return parts.joinToString(" · ")
     }
 
+    /** Human-readable live ARCore tracking issue (empty when tracking is healthy). */
+    var trackingIssue: String = ""
+        private set
+    val isFindingPlanes get() = findingPlanes
+    val livePlaneCount get() = walls.size
+
     /** The one thing to do next while scanning. */
     fun hint(): String {
-        if (!tracked) return "Move the phone slowly side to side"
+        if (!tracked) return trackingIssue.ifEmpty { "Move the phone slowly side to side" }
+        if (trackingIssue.isNotEmpty()) return trackingIssue
         if (java.lang.Long.bitCount(lookMask and DOWN_MASK) < 6 || !floorFound) return "Tilt down and sweep slowly across the floor"
         if (java.lang.Long.bitCount(lookMask and UP_MASK) < 8) return "Tilt up and sweep slowly across the ceiling"
         if (Integer.bitCount(wallSectors) < 12) {
@@ -172,25 +179,38 @@ class Room(private val context: Context) {
         return "All areas scanned"
     }
 
-    /** Geometry-only surface types for live surfaces: floor well below the head, ceiling above it, the rest raised. */
+    /** Geometry-only surface types for live surfaces: works whether standing, seated, or tilting toward the floor. */
     private fun classify(list: List<Wall>) {
         var wallMask = 0
         var floor = false
         var ceil = false
         var raised = false
         val hy = position[1]
+        val baseEye = minOf(0f, hy)
         for (w in list) {
             val cx = w.matrix[12]; val cy = w.matrix[13]; val cz = w.matrix[14]
             val a = Geometry.area(w.polygon)
             if (w.vertical) {
-                if (a < 0.2f) continue
+                if (a < 0.12f) continue
+                // Mark centroid AND every polygon vertex so wide walls fill all heading sectors they actually span.
                 wallMask = wallMask or (1 shl sectorOf(cx - position[0], cz - position[2]))
+                val m = w.matrix
+                val poly = w.polygon
+                var i = 0
+                while (i + 1 < poly.size) {
+                    val u = poly[i]
+                    val v = poly[i + 1]
+                    val wx = m[0] * u + m[8] * v + m[12]
+                    val wz = m[2] * u + m[10] * v + m[14]
+                    wallMask = wallMask or (1 shl sectorOf(wx - position[0], wz - position[2]))
+                    i += 2
+                }
             } else {
-                if (a < 0.3f) continue
+                if (a < 0.25f) continue
                 when {
-                    cy < hy - 1.0f -> floor = true
-                    cy > hy + 0.45f -> ceil = true
-                    cy < hy - 0.2f && a >= 0.08f -> raised = true
+                    w.matrix[5] > 0.7f && cy < baseEye - 0.55f -> floor = true
+                    cy > maxOf(0f, hy) + 0.40f -> ceil = true
+                    w.matrix[5] > 0.7f && cy < hy - 0.15f && a >= 0.08f -> raised = true
                 }
             }
         }
@@ -259,7 +279,8 @@ class Room(private val context: Context) {
             if (!running) return 0L
             val now = android.os.SystemClock.uptimeMillis()
             val noFrames = now - lastFrameAt
-            val lost = if (lastTrackedAt == 0L) 0L else now - lastTrackedAt - 1500L
+            // Give ARCore generous time (4.5s + STALL_MS) to recover from blank walls / motion blur before restarting.
+            val lost = if (lastTrackedAt == 0L) 0L else (now - lastTrackedAt - 4500L).coerceAtLeast(0L)
             return maxOf(noFrames, lost)
         }
     private var frames = 0
@@ -309,7 +330,7 @@ class Room(private val context: Context) {
             // Small CPU image for hand tracking, the widest and sharpest texture for the real world.
             Log.i(TAG, "configs: " + configs.joinToString { "${it.textureSize}/${it.imageSize}/${it.fpsRange}" })
             configs.minWithOrNull(
-                compareBy<CameraConfig>({ abs(it.textureSize.width * 3 - it.textureSize.height * 4) > 8 }, { it.textureSize.height < 1000 }, { abs(it.imageSize.height - 480) })
+                compareBy<CameraConfig>({ abs(it.textureSize.width * 3 - it.textureSize.height * 4) > 8 }, { it.textureSize.height < 720 }, { abs(it.imageSize.height - 480) })
                     .thenByDescending { it.textureSize.width },
             )?.let {
                 s.cameraConfig = it
@@ -320,7 +341,8 @@ class Room(private val context: Context) {
                     updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
                     planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
                     lightEstimationMode = Config.LightEstimationMode.DISABLED
-                    focusMode = Config.FocusMode.AUTO
+                    // FIXED focus avoids lens focus hunting that shifts focal length and degrades live SLAM tracking.
+                    focusMode = Config.FocusMode.FIXED
                 },
             )
             session = s
@@ -584,21 +606,32 @@ class Room(private val context: Context) {
         if (f.timestamp == 0L || f.timestamp == stamp) return false
         stamp = f.timestamp
         newFrame = true
-        // How old is the frame? On a hot phone ARCore falls behind; an old frame gets painted in the wrong place (double image).
+        // Check clock alignment with a rolling recovery window instead of permanently latching false after startup lag.
         val lagMs = (android.os.SystemClock.elapsedRealtimeNanos() - f.timestamp) / 1_000_000
-        if (lagChecks < 30) {
-            lagChecks++
-            if (lagMs in 0..300) clockMatches++
+        if (lagMs in 0..500) {
+            clockMatches = (clockMatches + 1).coerceAtMost(30)
+        } else if (lagMs < -50 || lagMs > 2500) {
+            clockMatches = (clockMatches - 1).coerceAtLeast(0)
         }
-        val clockOk = clockMatches >= 20 // the measurement is only meaningful if the camera clock matches the system clock
+        lagChecks = (lagChecks + 1).coerceAtMost(60)
+        val clockOk = clockMatches >= 12
         frameTimeOk = clockOk
         lag = if (clockOk) lagMs else 0
-        fresh = !clockOk || lagMs < 150
-        if (!clockOk || lagMs < 600) lastFrameAt = android.os.SystemClock.uptimeMillis()
+        fresh = !clockOk || lagMs < 220
+        if (!clockOk || lagMs < 800) lastFrameAt = android.os.SystemClock.uptimeMillis()
         frame = f
         val camera = f.camera
         tracked = camera.trackingState == TrackingState.TRACKING
-        fresh = fresh && camera.trackingFailureReason == com.google.ar.core.TrackingFailureReason.NONE
+        val reason = camera.trackingFailureReason
+        trackingIssue = when (reason) {
+            com.google.ar.core.TrackingFailureReason.INSUFFICIENT_LIGHT -> "Too dark — turn on room lights"
+            com.google.ar.core.TrackingFailureReason.EXCESSIVE_MOTION -> "Moving too fast — slow down"
+            com.google.ar.core.TrackingFailureReason.INSUFFICIENT_FEATURES -> "Low detail — aim at textured objects"
+            com.google.ar.core.TrackingFailureReason.CAMERA_UNAVAILABLE -> "Camera busy — waiting"
+            com.google.ar.core.TrackingFailureReason.BAD_STATE -> "Tracking resetting…"
+            else -> ""
+        }
+        fresh = fresh && reason == com.google.ar.core.TrackingFailureReason.NONE
         // Looking for the saved room never times out: it stays silently in the background until the room is found,
         // a fresh scan is started, or the user stops it. There is no panel to dismiss and nothing to wait for.
         if (!tracked) {
@@ -673,14 +706,16 @@ class Room(private val context: Context) {
         lens[2] = intrinsics.principalPoint[0] / size[0]
         lens[3] = intrinsics.principalPoint[1] / size[1]
 
-        // While plane finding is off, the last found walls stay as they are.
-        if (frames++ % 15 == 0 && findingPlanes) collect(s)
+        // Poll live planes faster while actively scanning (~4 Hz) so walls & floor appear smoothly in real time.
+        val collectEvery = if (scanning) 8 else 15
+        if (frames++ % collectEvery == 0 && findingPlanes) collect(s)
         // 3D points: always while locating (the matcher needs them) and once the room is locked or saved (they
         // grow the learned room model), even if the frame is not perfectly fresh. During a fresh scan only fresh,
         // tracked frames are used, so the points stored with the new room are clean geometry.
         val known = locating || mapLocked || savedThisSession
         val collectPts = known || (findingPlanes && fresh)
-        if (frames % 5 == 0 && collectPts) collectPoints(f, known)
+        val ptsEvery = if (scanning) 3 else 5
+        if (frames % ptsEvery == 0 && collectPts) collectPoints(f, known)
         return true
     }
 
@@ -707,8 +742,8 @@ class Room(private val context: Context) {
             buf.get(a, 0, need)   // x, y, z, confidence per point, in the ARCore world
             val cx = cameraAr[0]; val cy = cameraAr[1]; val cz = cameraAr[2]
             val s = sceneFromAr
-            // During locating, use lower confidence threshold and larger radius to get more points
-            val confThresh = if (rawAr) 0.15f else 0.25f
+            // During locating or scanning, accept slightly lower confidence so sparse walls still fill in smoothly.
+            val confThresh = if (rawAr) 0.15f else 0.18f
             val maxDist2 = if (rawAr) 64f else 36f  // 8m vs 6m during locating
             for (i in 0 until n) {
                 val o = i * 4
