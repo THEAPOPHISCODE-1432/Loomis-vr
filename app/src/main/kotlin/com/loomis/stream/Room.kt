@@ -42,7 +42,8 @@ class Room(private val context: Context) {
 
     class WallHit(val distance: Float, val normal: FloatArray, val vertical: Boolean)
 
-    private var session: Session? = null
+    @Volatile private var session: Session? = null
+    private val sessionLock = Any()
     @Volatile private var running = false
     val active get() = running
 
@@ -210,11 +211,11 @@ class Room(private val context: Context) {
                     i += 2
                 }
             } else {
-                if (a < 0.25f) continue
+                if (a < 0.08f) continue
                 when {
-                    w.matrix[5] > 0.7f && cy < baseEye - 0.55f -> floor = true
-                    cy > maxOf(0f, hy) + 0.40f -> ceil = true
-                    w.matrix[5] > 0.7f && cy < hy - 0.15f && a >= 0.08f -> raised = true
+                    w.matrix[5] > 0.7f && cy < baseEye - 0.55f && a >= 0.25f -> floor = true
+                    w.matrix[5] < -0.7f && cy > maxOf(0f, hy) + 0.40f && a >= 0.25f -> ceil = true
+                    w.matrix[5] > 0.7f && cy < hy - 0.15f -> raised = true
                 }
             }
         }
@@ -234,6 +235,7 @@ class Room(private val context: Context) {
         ceilingFound = false
         raisedFound = false
         cloud.clear()
+        cloudRenderCount = -1
         liveCloud.clear()
         savedIndex = null
         locked = null
@@ -444,10 +446,10 @@ class Room(private val context: Context) {
         false
     }
 
-    fun resume(): Boolean {
-        val s = session ?: return false
-        if (running) return true
-        return try {
+    fun resume(): Boolean = synchronized(sessionLock) {
+        val s = session ?: return@synchronized false
+        if (running) return@synchronized true
+        return@synchronized try {
             s.resume()
             running = true
             lastFrameAt = android.os.SystemClock.uptimeMillis()
@@ -460,9 +462,9 @@ class Room(private val context: Context) {
         }
     }
 
-    /** Called after rendering has stopped. */
-    fun pause() {
-        if (!running) return
+    /** Called after rendering has stopped (or serialized with update/resume on the GL thread). */
+    fun pause() = synchronized(sessionLock) {
+        if (!running) return@synchronized
         running = false
         tracked = false
         frame = null
@@ -488,16 +490,25 @@ class Room(private val context: Context) {
             Gl.delete(depthTexture)
             depthTexture = 0
         }
+        if (texture != 0) {
+            Gl.delete(texture)
+            texture = 0
+        }
         depthW = 0
         depthH = 0
         depthReady = false
     }
 
+    fun resetDepthErrors() {
+        depthErrors = 0
+        depthError = ""
+    }
+
     /** Turns ARCore automatic depth on/off when supported (honors user setting & thermal guard). */
-    fun setDepthEnabled(on: Boolean) {
-        val s = session ?: return
+    fun setDepthEnabled(on: Boolean) = synchronized(sessionLock) {
+        val s = session ?: return@synchronized
         val want = on && depthSupported && depthErrors < 5
-        if (want == depthModeActive) return
+        if (want == depthModeActive) return@synchronized
         runCatching {
             s.configure(s.config.apply {
                 depthMode = if (want) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
@@ -576,6 +587,7 @@ class Room(private val context: Context) {
                 }
             }
             dst.flip()
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             if (depthTexture == 0) {
                 val ids = IntArray(1)
                 GLES30.glGenTextures(1, ids, 0)
@@ -633,7 +645,7 @@ class Room(private val context: Context) {
         }
     }
 
-    fun close() {
+    fun close() = synchronized(sessionLock) {
         pause()
         cancelSolve()
         solver.shutdownNow()
@@ -1199,6 +1211,7 @@ class Room(private val context: Context) {
         seedLearnedFromSaved(map, r)
         // Keep the saved 3D points in the scene too (mapped into the live world), so they stay available.
         cloud.clear()
+        cloudRenderCount = -1
         for (pt in map.points) {
             r.toLive(pt.x, pt.y, pt.z, tmp)
             val sx = sceneFromAr[0] * tmp[0] + sceneFromAr[4] * tmp[1] + sceneFromAr[8] * tmp[2] + sceneFromAr[12]

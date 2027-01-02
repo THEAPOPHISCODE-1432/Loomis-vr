@@ -141,8 +141,12 @@ object AiCommandParser {
         if (low in listOf("read text", "scan text", "ocr", "read this", "what does this say", "scan words")) {
             return VrCommand.ScanTextOcr
         }
-        Regex("^translate\\s+(.+?)\\s+(?:to|into)\\s+([a-zA-Z ]+)$", RegexOption.IGNORE_CASE).matchEntire(clean)?.let { m ->
+        val noPunct = clean.trimEnd('.', '!', '?', ' ')
+        Regex("^translate\\s+(.+?)\\s+(?:to|into)\\s+([a-zA-Z ]+)$", RegexOption.IGNORE_CASE).matchEntire(noPunct)?.let { m ->
             return VrCommand.Translate(m.groupValues[1].trim(), m.groupValues[2].trim())
+        }
+        Regex("^(?:load|restore|open)\\s+workspace\\s+(.+)$", RegexOption.IGNORE_CASE).matchEntire(noPunct)?.let {
+            return VrCommand.LoadWorkspace(it.groupValues[1].trim())
         }
         Regex("^(?:open|launch|start)\\s+(?:the\\s+)?pc(?:\\s+screen|\\s+desktop)?$").matchEntire(low)?.let {
             return VrCommand.OpenPcScreen
@@ -172,9 +176,6 @@ object AiCommandParser {
             return VrCommand.SaveWorkspace(it.groupValues[1].trim())
         }
         if (low == "save workspace" || low == "save layout") return VrCommand.SaveWorkspace("AI Saved")
-        Regex("^(?:load|restore|open)\\s+workspace\\s+(.+)$", RegexOption.IGNORE_CASE).matchEntire(clean)?.let {
-            return VrCommand.LoadWorkspace(it.groupValues[1].trim())
-        }
         if (low.contains("smart organize") || low.contains("organize windows") || low.contains("arrange arc") || low.contains("arc layout")) {
             return VrCommand.ArrangeWindows(SnapFormation.ARC)
         }

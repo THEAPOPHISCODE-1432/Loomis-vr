@@ -330,10 +330,10 @@ object ProfileStore {
                 minDetectionConfidence = num(handObj?.get("minDet"), 0.40f),
                 minPresenceConfidence = num(handObj?.get("minPres"), 0.35f),
                 minTrackingConfidence = num(handObj?.get("minTrack"), 0.35f),
-                gestureMinConfidence = num(handObj?.get("gestureMinConf"), 0.45f),
+                gestureMinConfidence = num(handObj?.get("gestureMinConf"), 0.25f),
                 oneEuroMinCutoff = num(handObj?.get("cutoff"), 1.6f),
                 oneEuroBeta = num(handObj?.get("beta"), 0.35f),
-                lowLightBoost = bool(handObj?.get("lowLight"), true),
+                lowLightBoost = bool(handObj?.get("lowLight"), false),
                 pinchScaleBias = num(handObj?.get("pinchBias"), 1.0f),
                 recoveryHoldFrames = num(handObj?.get("recoveryFrames"), 10f).toInt(),
             ).clamped()

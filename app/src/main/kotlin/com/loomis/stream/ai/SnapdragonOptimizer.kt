@@ -61,6 +61,7 @@ object SnapdragonOptimizer {
         requestedCtx: Int = 2048,
         requestedThreads: Int = 4,
         preferGpuOffload: Boolean = true,
+        modelSizeBytes: Long = 0L,
     ): ModelLoadPlan {
         if (hw.thermal >= ThermalGuard.Level.HOT) {
             return ModelLoadPlan(
@@ -73,7 +74,13 @@ object SnapdragonOptimizer {
                 denyReason = "Phone is warm (${hw.thermal.name}): local AI paused to keep VR cool",
             )
         }
-        if (hw.lowMemory || hw.availRamMb < MIN_LOAD_AVAIL_RAM_MB) {
+        val minRamMb = if (modelSizeBytes in 1L..650_000_000L) {
+            maxOf(900L, (modelSizeBytes / (1024L * 1024L)) + 520L)
+        } else {
+            MIN_LOAD_AVAIL_RAM_MB
+        }
+        val modelLabel = if (modelSizeBytes in 1L..650_000_000L) "Qwen3 0.6B" else "local Qwen3"
+        if (hw.lowMemory || hw.availRamMb < minRamMb) {
             return ModelLoadPlan(
                 allowed = false,
                 nCtx = 1024,
@@ -81,7 +88,7 @@ object SnapdragonOptimizer {
                 nGpuLayers = 0,
                 useMmap = true,
                 backendSummary = "Blocked (low RAM: ${hw.availRamMb} MB free)",
-                denyReason = "Need at least ${MIN_LOAD_AVAIL_RAM_MB} MB free RAM to load Qwen3 1.7B (${hw.availRamMb} MB free)",
+                denyReason = "Need at least $minRamMb MB free RAM to load $modelLabel (${hw.availRamMb} MB free)",
             )
         }
 

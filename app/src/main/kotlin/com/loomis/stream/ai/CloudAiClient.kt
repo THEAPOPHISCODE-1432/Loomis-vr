@@ -9,10 +9,15 @@ import java.net.URL
  */
 class CloudAiClient {
     @Volatile private var activeConn: HttpURLConnection? = null
+    @Volatile private var cancelled = false
 
     fun cancel() {
-        runCatching { activeConn?.disconnect() }
+        cancelled = true
+        val conn = activeConn
         activeConn = null
+        if (conn != null) {
+            Thread({ runCatching { conn.disconnect() } }, "loomis-http-cancel").apply { isDaemon = true }.start()
+        }
     }
 
     fun callOpenAi(
@@ -44,13 +49,14 @@ class CloudAiClient {
         systemPrompt: String,
         userPrompt: String,
         imageBase64Jpeg: String? = null,
-        maxTokens: Int = 320,
+        maxTokens: Int = 640,
     ): AiResponse {
         val start = System.currentTimeMillis()
         if (apiKey.isBlank()) {
             return AiResponse("", AiBackend.GEMINI, 0L, error = "Gemini API key is not configured")
         }
-        val body = CloudAiProtocol.buildGeminiBody(systemPrompt, userPrompt, imageBase64Jpeg, maxTokens)
+        val useDisableThinking = model.contains("2.5", ignoreCase = true)
+        val body = CloudAiProtocol.buildGeminiBody(systemPrompt, userPrompt, imageBase64Jpeg, maxTokens, disableThinking = useDisableThinking)
         return postJson(
             url = CloudAiProtocol.geminiEndpoint(model),
             headers = mapOf("x-goog-api-key" to apiKey.trim()),
@@ -70,6 +76,7 @@ class CloudAiClient {
         parser: (String) -> String?,
     ): AiResponse {
         var conn: HttpURLConnection? = null
+        cancelled = false
         return try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -80,6 +87,10 @@ class CloudAiClient {
                 headers.forEach { (k, v) -> setRequestProperty(k, v) }
             }
             activeConn = conn
+            if (cancelled) {
+                runCatching { conn.disconnect() }
+                return AiResponse("", backend, System.currentTimeMillis() - startedAt, error = "Cancelled")
+            }
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream

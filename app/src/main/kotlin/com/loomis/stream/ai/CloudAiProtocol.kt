@@ -51,12 +51,14 @@ object CloudAiProtocol {
         systemPrompt: String,
         userPrompt: String,
         imageBase64Jpeg: String? = null,
-        maxTokens: Int = 320,
+        maxTokens: Int = 640,
+        disableThinking: Boolean = true,
     ): String {
         val imgPart = if (!imageBase64Jpeg.isNullOrEmpty()) {
             """,{"inline_data":{"mime_type":"image/jpeg","data":"$imageBase64Jpeg"}}"""
         } else ""
-        return """{"system_instruction":{"parts":[{"text":"${jsonEscape(systemPrompt)}"}]},"contents":[{"role":"user","parts":[{"text":"${jsonEscape(userPrompt)}"}$imgPart]}],"generationConfig":{"maxOutputTokens":$maxTokens}}"""
+        val think = if (disableThinking) ""","thinkingConfig":{"thinkingBudget":0}""" else ""
+        return """{"system_instruction":{"parts":[{"text":"${jsonEscape(systemPrompt)}"}]},"contents":[{"role":"user","parts":[{"text":"${jsonEscape(userPrompt)}"}$imgPart]}],"generationConfig":{"maxOutputTokens":$maxTokens$think}}"""
     }
 
     /** Extracts the assistant message text from an OpenAI Chat Completions JSON response. */
@@ -69,13 +71,45 @@ object CloudAiProtocol {
         return extractJsonStringField(json, "content", searchFrom)
     }
 
-    /** Extracts the first candidate text part from a Google Gemini generateContent JSON response. */
+    /** Extracts non-thought candidate text parts from a Google Gemini generateContent JSON response. */
     fun parseGeminiText(json: String): String? {
         val candIdx = json.indexOf("\"candidates\"")
         if (candIdx < 0) return null
         val partsIdx = json.indexOf("\"parts\"", candIdx)
-        val searchFrom = if (partsIdx >= 0) partsIdx else candIdx
-        return extractJsonStringField(json, "text", searchFrom)
+        if (partsIdx < 0) return extractJsonStringField(json, "text", candIdx)
+        val arrStart = json.indexOf('[', partsIdx)
+        if (arrStart < 0) return extractJsonStringField(json, "text", partsIdx)
+        val collected = StringBuilder()
+        var i = arrStart + 1
+        while (i < json.length) {
+            while (i < json.length && (json[i].isWhitespace() || json[i] == ',')) i++
+            if (i >= json.length || json[i] == ']') break
+            if (json[i] != '{') { i++; continue }
+            var depth = 0
+            var inStr = false
+            var end = i
+            while (end < json.length) {
+                val c = json[end]
+                if (inStr) {
+                    if (c == '\\') end++
+                    else if (c == '"') inStr = false
+                } else {
+                    if (c == '"') inStr = true
+                    else if (c == '{') depth++
+                    else if (c == '}') { depth--; if (depth == 0) { end++; break } }
+                }
+                end++
+            }
+            val part = json.substring(i, end.coerceAtMost(json.length))
+            val isThought = Regex("\"thought\"\\s*:\\s*true").containsMatchIn(part)
+            if (!isThought) {
+                extractJsonStringField(part, "text", 0)?.let { txt ->
+                    if (txt.isNotEmpty()) collected.append(txt)
+                }
+            }
+            i = end
+        }
+        return collected.toString().ifEmpty { null }
     }
 
     /** Extracts a readable error message from OpenAI or Gemini error JSON. */

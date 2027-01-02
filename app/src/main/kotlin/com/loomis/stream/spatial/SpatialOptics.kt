@@ -69,7 +69,7 @@ class SafetyBreakthrough {
             return 0f
         }
         val safeDt = dt.coerceIn(0.001f, 0.1f)
-        val speedFactor = ((speedMps - SPEED_START_MPS) / (SPEED_FULL_MPS - SPEED_START_MPS)).coerceIn(0f, 1f)
+        val speedFactor = if (speedMps.isFinite()) ((speedMps - SPEED_START_MPS) / (SPEED_FULL_MPS - SPEED_START_MPS)).coerceIn(0f, 1f) else 0f
         val wallFactor = if (nearestWallDistM.isFinite()) {
             ((WALL_START_M - nearestWallDistM) / (WALL_START_M - WALL_FULL_M)).coerceIn(0f, 1f)
         } else {
@@ -132,7 +132,7 @@ class LightAdapter {
         val targetB: Float
         val targetShadow: Float
 
-        if (!enabled || !valid || !pixelIntensity.isFinite()) {
+        if (!enabled || !valid || !pixelIntensity.isFinite() || !corrR.isFinite() || !corrG.isFinite() || !corrB.isFinite()) {
             targetAmp = 1f
             targetR = 1f
             targetG = 1f

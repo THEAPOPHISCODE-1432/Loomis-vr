@@ -355,6 +355,10 @@ class Scene(
     private var dwellElement: Element? = null
     private val dwellRay = FloatArray(3)
     private var dwellSpent = false
+    private var snapTurnLatched = false
+    private var lastStickPageAt = 0L
+    private var lastTwoHandPairTs = 0L
+    private var activeControllerBtns: Map<ControllerButton, VrInputAction>? = null
     // Vision Pro–style real-world optics, safety breakthrough, ambient light adaptation, and live snap preview.
     private val safetyBreakthrough = SafetyBreakthrough()
     private val lightAdapter = LightAdapter()
@@ -471,6 +475,14 @@ class Scene(
         handConfig = prefs.handTrackingConfig(),
         gestureBindings = LinkedHashMap(gestureRegistry.bindings),
         gestureTemplates = gestureRegistry.templates.values.toList(),
+        controllerProfile = ControllerProfile(
+            id = base.id,
+            name = base.name,
+            leftStick = StickRole.entries[prefs.controllerLeftStickRole.coerceIn(0, StickRole.entries.lastIndex)],
+            rightStick = StickRole.entries[prefs.controllerRightStickRole.coerceIn(0, StickRole.entries.lastIndex)],
+            buttons = LinkedHashMap(activeControllerButtons() ?: ControllerProfile.defaultButtons()),
+            calibration = prefs.controllerCalibration(),
+        ),
         keyboardTheme = prefs.kbTheme,
         keyboardLayout = prefs.kbLayout,
         keyboardScalePct = prefs.kbScalePct,
@@ -517,6 +529,16 @@ class Scene(
         gestureRegistry.templates.clear()
         p.gestureTemplates.forEach { gestureRegistry.templates[it.slot] = it }
         syncGestureMaps()
+        val cp = p.controllerProfile
+        activeControllerBtns = LinkedHashMap(cp.buttons)
+        prefs.controllerLeftStickRole = cp.leftStick.ordinal
+        prefs.controllerRightStickRole = cp.rightStick.ordinal
+        prefs.controllerLeftDeadzonePct = (cp.calibration.leftDeadzone * 100f).toInt().coerceIn(2, 45)
+        prefs.controllerRightDeadzonePct = (cp.calibration.rightDeadzone * 100f).toInt().coerceIn(2, 45)
+        prefs.controllerSensitivityPct = (cp.calibration.stickSensitivity * 100f).toInt().coerceIn(40, 250)
+        prefs.controllerInvertLeftY = cp.calibration.invertLeftY
+        prefs.controllerInvertRightY = cp.calibration.invertRightY
+        prefs.controllerHaptics = cp.calibration.hapticsEnabled
         val mode = WindowAnchorMode.entries[prefs.windowAnchorMode.coerceIn(0, WindowAnchorMode.entries.lastIndex)]
         val border = BorderStyle.entries[prefs.windowBorderStyle.coerceIn(0, BorderStyle.entries.lastIndex)]
         windows.forEach { it.anchorMode = mode; it.borderStyle = border }
@@ -528,26 +550,38 @@ class Scene(
         if (homeVisible) buildHome()
     }
 
+    fun activeControllerButtons(): Map<ControllerButton, VrInputAction>? = activeControllerBtns
+
     /** Called on GL thread from GamepadManager each frame with calibrated stick deltas. */
-    fun applyControllerFrame(out: ControllerFrameOutput) {
-        if (!out.hasMotion) return
+    fun applyControllerFrame(out: ControllerFrameOutput, rawTurnX: Float = 0f) {
         val now = SystemClock.uptimeMillis()
+        val turnMode = TurnMode.entries[prefs.turnMode.coerceIn(0, TurnMode.entries.lastIndex)]
+        if (turnMode == TurnMode.SNAP) {
+            if (abs(rawTurnX) < 0.25f) snapTurnLatched = false
+            else if (!snapTurnLatched && abs(rawTurnX) > 0.65f) {
+                snapTurnLatched = true
+                host.virtualTurn((if (rawTurnX < 0f) 1f else -1f) * prefs.snapTurnDeg)
+            }
+        }
+        if (!out.hasMotion) return
         val pSens = prefs.pointerSensitivityPct / 100f
-        if (out.pointerDx != 0f || out.pointerDy != 0f) {
+        if (!gazeTyping && (out.pointerDx != 0f || out.pointerDy != 0f)) {
             controllerBiasYaw = (controllerBiasYaw - out.pointerDx * 85f * pSens).coerceIn(-65f, 65f)
             controllerBiasPitch = (controllerBiasPitch + out.pointerDy * 85f * pSens).coerceIn(-55f, 55f)
             controllerActiveUntil = now + 2600L
         }
         if (out.scrollX != 0f || out.scrollY != 0f) {
-            onScroll(out.scrollX * 5.0f, out.scrollY * 6.0f)
-        }
-        if (out.turnDelta != 0f) {
-            val turnMode = TurnMode.entries[prefs.turnMode.coerceIn(0, TurnMode.entries.lastIndex)]
-            if (turnMode == TurnMode.SMOOTH) {
-                host.virtualTurn(out.turnDelta * prefs.smoothTurnDegPerSec)
-            } else if (abs(out.turnDelta) > 0.008f) {
-                host.virtualTurn((if (out.turnDelta > 0f) 1f else -1f) * prefs.snapTurnDeg)
+            if (homeVisible && tab == Tab.APPS) {
+                if (now - lastStickPageAt >= 420L && abs(out.scrollY) > 0.01f) {
+                    lastStickPageAt = now
+                    goTo(page + if (out.scrollY < 0f) 1 else -1)
+                }
+            } else {
+                onScroll(out.scrollX * 5.0f, out.scrollY * 6.0f)
             }
+        }
+        if (out.turnDelta != 0f && turnMode == TurnMode.SMOOTH) {
+            host.virtualTurn(out.turnDelta * prefs.smoothTurnDegPerSec)
         }
         val win = focused?.takeIf { !it.closed && !homeVisible }
         if (win != null && (out.moveWindowX != 0f || out.moveWindowY != 0f)) {
@@ -697,10 +731,14 @@ class Scene(
             kotlin.math.abs(frame.timestampMs - lf.timestampMs) < 250L &&
             kotlin.math.abs(frame.timestampMs - rf.timestampMs) < 250L
         ) {
-            val two = gestureRegistry.updateTwoHands(lf, rf)
-            if (two != null && two.action != VrInputAction.NONE) {
-                toast("Two-hand: ${two.type.label} -> ${two.action.label}")
-                executeInputAction(two.action, down = true)
+            val pairTs = maxOf(lf.timestampMs, rf.timestampMs)
+            if (pairTs != lastTwoHandPairTs) {
+                lastTwoHandPairTs = pairTs
+                val two = gestureRegistry.updateTwoHands(lf, rf)
+                if (two != null && two.action != VrInputAction.NONE) {
+                    toast("Two-hand: ${two.type.label} -> ${two.action.label}")
+                    executeInputAction(two.action, down = true)
+                }
             }
         }
     }
@@ -1566,7 +1604,8 @@ class Scene(
                 }
                 toggle("Depth occlusion$depthSuffix", prefs.realWorldOcclusion) {
                     prefs.realWorldOcclusion = it
-                    room.setDepthEnabled(it && room.tracked && thermal.level <= ThermalGuard.Level.WARM)
+                    if (it) room.resetDepthErrors()
+                    room.setDepthEnabled(it && thermal.level <= ThermalGuard.Level.WARM)
                 }
                 toggle("Light matching${if (room.active && room.lightValid) " (live)" else ""}", prefs.realWorldLightMatch) {
                     prefs.realWorldLightMatch = it
@@ -1577,9 +1616,12 @@ class Scene(
                 val activeName = cat.active()?.name ?: RoomCatalog.DEFAULT_NAME
                 val yInfo = rowY()
                 label(home, "Space: $activeName (${cat.rooms.size} saved)", 0f, yInfo, 0.036f, 600, 38f).z = 0.005f
-                val find = room.active && room.hasSavedMap && !room.worldLocked
+                val find = room.active && room.hasSavedMap && !room.worldLocked && !locating
                 actionRow(buildList {
-                    if (room.active) add((if (find) "Find room" else "Rescan room") to { if (find) startLocate() else host.rescan() })
+                    if (room.active) {
+                        if (find) add("Find room" to { startLocate() })
+                        add("Rescan room" to { host.rescan() })
+                    }
                     if (cat.rooms.size > 1) add("Next space" to {
                         val idx = cat.rooms.indexOfFirst { it.id == cat.activeId }.coerceAtLeast(0)
                         switchToRoom(cat.rooms[(idx + 1) % cat.rooms.size])
@@ -1652,7 +1694,8 @@ class Scene(
                 curve = w.curve,
             )
         }
-        val idx = (workspacePresets.size % WorkspaceStore.MAX_PRESETS) + 1
+        val used = workspacePresets.map { it.id }.toSet()
+        val idx = (1..WorkspaceStore.MAX_PRESETS).firstOrNull { "preset_$it" !in used } ?: 1
         val id = "preset_$idx"
         val name = customName?.trim()?.takeIf { it.isNotEmpty() }?.take(20) ?: "Preset $idx (${items.size})"
         workspacePresets.removeAll { it.id == id }
@@ -1665,6 +1708,14 @@ class Scene(
 
     private fun loadPreset(preset: WorkspacePreset) {
         if (preset.windows.isEmpty()) return
+        val canOpenAny = preset.windows.any { pw ->
+            if (pw.kind == PlacedWindow.PC) pcHost.isNotEmpty()
+            else shell.service != null && apps.any { it.component == pw.component }
+        }
+        if (!canOpenAny) {
+            toast("Couldn't open preset apps (check Shizuku / PC address)")
+            return
+        }
         closeAll()
         val centerYaw = headYaw()
         var opened = 0
@@ -1919,7 +1970,7 @@ class Scene(
         // packed into one key so the caption is only built and the pill only rebuilt when something changed.
         val now = SystemClock.uptimeMillis()
         if (now >= statusClockAt) {
-            statusClock = clockFormat.format(Date(now))
+            statusClock = clockFormat.format(Date(System.currentTimeMillis()))
             statusClockAt = now + 1000L
             // Poll AI/controller state at 1 Hz instead of 60 Hz to avoid GL-thread allocations & IPC stalls.
             cachedAiReady = host.aiSnapshot().localLoaded
@@ -2014,8 +2065,9 @@ class Scene(
             return
         }
         val profile = appProfiles[app.component]
+        val defaultSize = WindowSizePreset.entries[prefs.windowSizePreset.coerceIn(0, WindowSizePreset.entries.lastIndex)].scale
         val window = AppWindow(app, app.landscape, shell, profile?.dpi ?: prefs.defaultDpi).apply {
-            size = profile?.size ?: 1f
+            size = profile?.size ?: defaultSize
             opacity = profile?.opacity ?: (prefs.defaultOpacityPct / 100f)
             curve = profile?.curve ?: (prefs.defaultCurvePct / 100f)
         }
@@ -2074,7 +2126,11 @@ class Scene(
         label(p, win.title, 0f, -0.14f, 0.045f, 600, 12f)
         // Connection state under the title, visible until the picture covers it.
         if (win is PcWindow) label(p, win.status, 0f, -0.25f, 0.036f, 500, 34f, alpha = 0.85f).z = 0.0008f
-        p.add(Element(0f, 0f, w, h, Shaders.IMAGE).apply { radius = 0.055f; tex = win.tex; window = win; alpha = 0f; z = 0.001f })
+        p.add(Element(0f, 0f, w, h, Shaders.IMAGE).apply {
+            radius = 0.055f; tex = win.tex; window = win
+            alpha = if (win.hasFrame && win.hadContent) 1f else 0f
+            z = 0.001f
+        })
 
         val y = -h / 2 - 0.15f
         button(p, Glyph.NEAR, 0.475f, y, 0.115f, glass = true) { push(win, 1 / 1.4f) }
@@ -2558,6 +2614,7 @@ class Scene(
             // right there; it never leaves the surface it is fixed to.
             val s = (win.anchorScale * factor).coerceIn(0.45f, 2.6f)
             p.targetScale = s
+            win.anchorScale = s
             if (win.anchor == Window3D.ANCHOR_TOP) {
                 // Keep the bottom edge resting on the surface while the window grows or shrinks around it.
                 p.targetPos[1] = win.anchorY + win.height * 0.5f * s + SNAP_GAP
@@ -2745,7 +2802,7 @@ class Scene(
         } else {
             planesWanted = want
         }
-        room.setDepthEnabled(prefs.realWorldOcclusion && room.tracked && thermal.level <= ThermalGuard.Level.WARM)
+        room.setDepthEnabled(prefs.realWorldOcclusion && thermal.level <= ThermalGuard.Level.WARM)
     }
 
     private val scanDoneMessage get() = if (room.walls.isEmpty()) "No surfaces found. You can rescan from Settings" else "Room saved. Grab a window by its bar to push it away"
@@ -2813,6 +2870,7 @@ class Scene(
     fun close(win: Window3D) {
         if (!windows.remove(win)) return
         if (cinema === win) exitCinema(false)
+        if (customizeWin === win) customizeWin = null
         if (pressed?.element?.window === win) pressed = null
         hit = null
         win.closed = true
@@ -3003,6 +3061,9 @@ class Scene(
             tipFilter.snap(sx, sy)
             filteredTipScratch[0] = sx
             filteredTipScratch[1] = sy
+            handNow[0] = sx
+            handNow[1] = sy
+            handNow.copyInto(aimAt)
             handSampleDirty = false
             lastHandSampleMs = SystemClock.uptimeMillis()
             handFresh = false
@@ -3123,6 +3184,9 @@ class Scene(
         handSeen = false
         closeness = 0f
         twoHand.reset()
+        gestureRegistry.reset()
+        gestureLeft.reset()
+        handRightFrame = null
     }
 
     // Secondary hand callbacks for two-hand pinch resize & rotate.
@@ -3137,12 +3201,18 @@ class Scene(
         hand2Seen = false
         hand2Pressed = false
         twoHand.reset()
+        gestureLeft.reset()
+        handLeftFrame = null
     }
 
     fun hand2Press() {
         hand2Pressed = true
+        val pe = pressed?.element
+        val holdingWindow = pe?.window != null || pe?.grab == true
         val win = focused
-        if (gestureParams.twoHandEnabled && handPressed && win != null && !win.closed && !homeVisible) {
+        if (gestureParams.twoHandEnabled && handPressed && holdingWindow && win != null && !win.closed && !homeVisible && pressed?.panel === win.panel) {
+            pe?.window?.touchUp()
+            inertia.stop()
             twoHand.start(handNow[0], handNow[1], hand2Now[0], hand2Now[1], win.size, win.panel.targetYaw)
         }
     }
@@ -3265,8 +3335,7 @@ class Scene(
                 e?.grab == true -> {
                     val reach = if (handPressed && depthAtPress > 0.05f) handDepth / depthAtPress else 1f
                     val factor = if (abs(reach - 1f) < 0.06f) 1f else (reach - if (reach > 1f) 0.06f else -0.06f).coerceIn(0.4f, 2.5f).pow(3f)
-                    val sens = gestureParams.handSensitivity
-                    kb.panel.targetYaw = rayYaw() + grabYaw * sens
+                    kb.panel.targetYaw = rayYaw() + grabYaw
                     kb.panel.targetPitch = (rayPitch() + grabPitch).coerceIn(-62f, -4f)
                     kb.panel.dist = (grabDistance * factor).coerceIn(0.6f, 1.7f)
                 }
@@ -3331,6 +3400,12 @@ class Scene(
             twoHand.reset()
             focused?.let { buildWindow(it); markLayout() }
         }
+        if (e.grab) windows.firstOrNull { it.panel === p.panel }?.let { w ->
+            if (w.anchor != Window3D.ANCHOR_NONE) {
+                w.anchorScale = w.panel.targetScale
+                markLayout()
+            }
+        }
         if (p.panel === kb.panel && e === kb.trackpadElement) kb.trackpadUp()
         else if (e.window != null) {
             e.window!!.touchUp()
@@ -3394,10 +3469,44 @@ class Scene(
             val panel = order[pi]
             if (!panel.visible || panel.alpha < 0.4f) continue
             val ownerWin = windows.firstOrNull { it.panel === panel }
-            val hitOk = if (ownerWin != null && ownerWin.curve > 0.005f)
-                panel.intersectSurface(eye, ray, ownerWin.width, ownerWin.height, ownerWin.curve, tmp)
-            else panel.intersect(eye, ray, tmp)
-            if (!hitOk) continue
+            val curved = ownerWin != null && ownerWin.curve > 0.005f
+            val flatHit = panel.intersect(eye, ray, tmp)
+            if (curved) {
+                // Hit-test toolbar, customize drawer, and corner handle on the flat panel plane so curvature never cuts them off.
+                if (flatHit) {
+                    val fx = tmp[0]; val fy = tmp[1]; val ft = tmp[2]
+                    var blockedFlat = false
+                    for (i in panel.elements.indices.reversed()) {
+                        val e = panel.elements[i]
+                        if (e.window != null || e.alpha * e.appear < 0.4f || !(e.interactive || e.blocks)) continue
+                        if (abs(fx - e.x) <= e.w / 2 + e.hitPad && abs(fy - e.y) <= e.h / 2 + e.hitPad) {
+                            if (e.interactive) {
+                                val locked = lockElement
+                                if (locked != null && lockPanel === panel && locked !== e && holds(panel, locked, fx, fy)) return fill(panel, locked, fx, fy, ft)
+                                return fill(panel, e, fx, fy, ft)
+                            }
+                            blockedFlat = true
+                        }
+                    }
+                    if (!blockedFlat && panel.intersectSurface(eye, ray, ownerWin!!.width, ownerWin.height, ownerWin.curve, tmp)) {
+                        val sx = tmp[0]; val sy = tmp[1]; val st = tmp[2]
+                        for (i in panel.elements.indices.reversed()) {
+                            val e = panel.elements[i]
+                            if (e.window == null || e.alpha * e.appear < 0.4f || !(e.interactive || e.blocks)) continue
+                            if (abs(sx - e.x) <= e.w / 2 + e.hitPad && abs(sy - e.y) <= e.h / 2 + e.hitPad) {
+                                return fill(panel, if (e.interactive) e else null, sx, sy, st)
+                            }
+                        }
+                    }
+                    if (blockedFlat) {
+                        val locked = lockElement
+                        if (locked != null && lockPanel === panel && holds(panel, locked, fx, fy)) return fill(panel, locked, fx, fy, ft)
+                        return fill(panel, null, fx, fy, ft)
+                    }
+                    continue
+                }
+                if (!panel.intersectSurface(eye, ray, ownerWin!!.width, ownerWin.height, ownerWin.curve, tmp)) continue
+            } else if (!flatHit) continue
             val x = tmp[0]; val y = tmp[1]; val t = tmp[2]
             var blocked = false
             for (i in panel.elements.indices.reversed()) {
@@ -3589,9 +3698,9 @@ class Scene(
                 label(hud, hudText, 0f, 0f, 0.028f, 600, 44f).z = 0.005f
             }
         }
-        // Step momentum inertia scrolling after pinch-drag release.
+        // Step momentum inertia scrolling only while the target window is visible.
         if (gestureParams.inertiaEnabled && inertia.step(dt, inertiaStep)) {
-            val iw = inertiaWin?.takeIf { !it.closed && it is AppWindow }
+            val iw = inertiaWin?.takeIf { !it.closed && it is AppWindow && it.panel.visible && !homeVisible }
             if (iw != null) iw.scroll(inertiaU, inertiaV, -inertiaStep[0] * 1.4f, inertiaStep[1] * 1.8f)
             else inertia.stop()
         }
@@ -3612,12 +3721,15 @@ class Scene(
             host.comfortVignette(vignetteCur)
         }
         lastTurnYaw = nowYaw
-        if (controllerActiveUntil > now && !handSeen && !lastTouching) {
+        if (controllerActiveUntil > now && !handSeen && !lastTouching && !gazeTyping) {
             val baseYaw = rayYaw() + controllerBiasYaw
             val basePitch = (rayPitch() + controllerBiasPitch).coerceIn(-75f, 75f)
             val yr = rad(baseYaw); val pr = rad(basePitch)
             ray[0] = -sin(yr) * cos(pr); ray[1] = sin(pr); ray[2] = -cos(yr) * cos(pr)
             pointerActive = true
+        } else if (controllerActiveUntil <= now && (controllerBiasYaw != 0f || controllerBiasPitch != 0f)) {
+            controllerBiasYaw = 0f
+            controllerBiasPitch = 0f
         }
         for (p in framePanels) p.update(ease, eye)
         val kbGrabbed = isDown && pressed?.panel === kb.panel && pressed?.element?.grab == true
@@ -3697,12 +3809,13 @@ class Scene(
         // down to the keyboard plane; the gap is how far the fingertip still is from that plane along the ray.
         val kbShown = kb.visible && kb.panel.alpha > 0.4f
         // Look-to-type (gaze on the keyboard) turns fingertip typing off: the gaze pointer does the typing.
-        val fingerMode = kbShown && handSeen && !isDown && !headGaze && pointerActive && !gazeTyping
+        val fingerMode = kbShown && kb.wantsTouch && handSeen && !isDown && !headGaze && pointerActive && !gazeTyping
         val hitKb = kbShown && kb.panel.intersect(eye, ray, kbTmp)
         val gap = if (hitKb) kbTmp[2] - (handDepth - FingerTap.AHEAD) else 10f
+        val extraTop = if (kb.layoutMode == KeyboardLayoutMode.PRO) Keyboard.PRO_ROW_EXTRA else 0f
         var approach = 1f
         if (fingerMode) {
-            val inPanel = hitKb && abs(kbTmp[0]) < Keyboard.W * 0.5f && abs(kbTmp[1]) < Keyboard.H * 0.5f
+            val inPanel = hitKb && abs(kbTmp[0]) < Keyboard.W * 0.5f && kbTmp[1] > -Keyboard.H * 0.5f && kbTmp[1] < Keyboard.H * 0.5f + extraTop
             val fired = fingerTap.update(dt, inPanel, gap)
             fingerOn = fingerTap.down && inPanel
             if (fired) {
@@ -3716,12 +3829,14 @@ class Scene(
             } else if (fingerTap.down) {
                 kb.touchNow(now)
             }
-            approach = ((FingerTap.ARM - gap) / (FingerTap.ARM - FingerTap.FIRE)).coerceIn(0.35f, 1f)
+            val arm = gestureParams.tapArm
+            val fire = gestureParams.tapFire
+            approach = ((arm - gap) / (arm - fire).coerceAtLeast(0.01f)).coerceIn(0.35f, 1f)
         } else {
             fingerTap.reset()
             fingerOn = false
         }
-        val fingerKey = if (fingerMode && fingerOn) over?.takeIf { kb.isKey(it) } else null
+        val fingerKey = if (fingerMode && fingerOn) kb.keyAt(kbTmp[0], kbTmp[1]) else null
         // Proximity hover: the pointer ray near the keyboard (or on its platter) lights up nearby keys. With a
         // fingertip the key under it brightens as the fingertip approaches the glass, like visionOS keycaps.
         val near = hitKb && !fingerMode && (hit?.panel === kb.panel || (hit == null && abs(kbTmp[0]) < 0.50f && abs(kbTmp[1]) < 0.33f))
@@ -3806,15 +3921,19 @@ class Scene(
             glUniform1i(program["uDepthTex"], 2)
             glUniform1i(program["uDepthOn"], 0)
             glUniform4f(program["uViewRect"], viewX.toFloat(), viewY.toFloat(), viewW.toFloat(), viewH.toFloat())
-            glUniform2f(program["uDepthOrigin"], room.depthOriginX, room.depthOriginY)
-            glUniform2f(program["uDepthX"], room.depthXX, room.depthXY)
-            glUniform2f(program["uDepthY"], room.depthYX, room.depthYY)
+            glUniformMatrix4fv(program["uCamRot"], 1, false, room.cameraRotation, 0)
+            glUniform4fv(program["uCamLens"], 1, room.lens, 0)
             glUniform3fv(program["uCamFwd"], 1, camFwd, 0)
             glUniform1f(program["uDepthMargin"], DepthOcclusionMath.DEFAULT_MARGIN_M)
             glUniform3f(program["uLightTint"], lightAdapter.tintR, lightAdapter.tintG, lightAdapter.tintB)
             glUniform1f(program["uLightAmp"], lightAdapter.amp)
             glUniform1f(program["uShadowScale"], lightAdapter.shadowScale)
-            glUniform1i(program["uCamera"], if (environment.isCamera) 1 else 0)
+            glUniform1i(program["uCamera"], when {
+                environment.isRawFallback -> 3
+                environment.isCamera -> 1
+                else -> 0
+            })
+            glUniform1f(program["uEnvYaw"], if (environment.realWorld) 0f else environment.yawOffsetRad)
             glUniform2f(program["uCamTan"], Environment.CAM_TAN_X, Environment.CAM_TAN_Y)
             glUniform1f(program["uFade"], environment.fade)
         }
@@ -3914,11 +4033,12 @@ class Scene(
         for (w in room.walls) {
             glUniformMatrix4fv(wallProgram["uModel"], 1, false, w.matrix, 0)
             glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, w.buffer)
-            val (r, g, b) = when (w.kind) {
-                RoomPlane.KIND_FLOOR -> Triple(0.30f, 0.88f, 0.58f)
-                RoomPlane.KIND_SURFACE -> Triple(1.0f, 0.74f, 0.28f)
-                RoomPlane.KIND_CEILING -> Triple(0.72f, 0.56f, 1.0f)
-                else -> Triple(0.55f, 0.80f, 1.0f)
+            val r: Float; val g: Float; val b: Float
+            when (w.kind) {
+                RoomPlane.KIND_FLOOR -> { r = 0.30f; g = 0.88f; b = 0.58f }
+                RoomPlane.KIND_SURFACE -> { r = 1.0f; g = 0.74f; b = 0.28f }
+                RoomPlane.KIND_CEILING -> { r = 0.72f; g = 0.56f; b = 1.0f }
+                else -> { r = 0.55f; g = 0.80f; b = 1.0f }
             }
             glUniform1i(wallProgram["uWire"], 0)
             glUniform4f(wallProgram["uColor"], r, g, b, if (wire) 0.22f else 0.75f)
@@ -3947,7 +4067,10 @@ class Scene(
     }
 
     private fun drawElement(panel: Panel, e: Element, allowDepth: Boolean = false) {
-        val ownerWin = if (e.window != null) e.window else if (e.mode == Shaders.GLASS || e.mode == Shaders.SHADOW) windows.firstOrNull { it.panel === panel && it.width == e.w && it.height == e.h } else null
+        val ownerWin = if (e.window != null) e.window else if (e.mode == Shaders.GLASS || e.mode == Shaders.SHADOW) {
+            windows.firstOrNull { it.panel === panel && it.width == e.w && it.height == e.h }
+                ?: closing.firstOrNull { it.panel === panel && it.width == e.w && it.height == e.h }
+        } else null
         val winOpacity = if (ownerWin != null) ownerWin.opacity else 1f
         val curve = if (ownerWin != null) ownerWin.curve else 0f
         val alpha = e.alpha * e.appear * e.fade * panel.alpha * winOpacity

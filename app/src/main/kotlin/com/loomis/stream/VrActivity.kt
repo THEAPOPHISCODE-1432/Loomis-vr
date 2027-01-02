@@ -234,12 +234,15 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         post { it.onPcPause() }
         post { it.onVrPause() }
         view.queueEvent(::stopDemo) // finalize the file cleanly (before GL stops)
+        val heldClick = gamepad.mapper.isAnyButtonHeld()
         camera.configure(passthrough = false, hands = false)
+        gamepad.mapper.reset()
         gamepad.stop()
         head.stop()
         thermal.stop()
         ai.onPause()
         clicks.stop()
+        if (heldClick) post { it.release() }
         view.onPause()
         started = false
         room.pause() // after GL has stopped
@@ -250,8 +253,12 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
         ai.close()
         camera.close()
-        io.shutdownNow()
-        Thread { if (io.awaitTermination(5, TimeUnit.SECONDS)) room.close() }.start()
+        io.shutdown()
+        Thread {
+            runCatching { io.awaitTermination(3, TimeUnit.SECONDS) }
+            io.shutdownNow()
+            room.close()
+        }.start()
         // Killing the service process also closes all virtual displays.
         shell.unbind()
         super.onDestroy()
@@ -260,6 +267,11 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) hideBars()
+        else {
+            val heldClick = gamepad.mapper.isAnyButtonHeld()
+            gamepad.mapper.reset()
+            if (heldClick) post { it.release() }
+        }
     }
 
     private fun hideBars() = window.insetsController?.run {
@@ -298,30 +310,37 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         val allowed = level < ThermalGuard.Level.HOT && cameraAllowed()
         if (roomOpened) {
             if (!allowed) {
-                // Pause ARCore on the GL thread while rendering continues.
-                if (room.active) view.queueEvent {
-                    room.pause()
+                // Pause ARCore on the GL thread, drop stale room frame, and fall back to a light panorama.
+                view.queueEvent {
+                    if (room.active) room.pause()
+                    scene?.environment?.dropRoom()
+                    scene?.environment?.select(Environment.PHOTO_BASE)
                     scene?.cancelScan("Phone is warm, camera paused")
                 }
                 camera.handsStopped()
                 return
             }
             camera.configure(passthrough = false, hands = false)
-            if (room.active || room.resume()) {
-                if (!prefs.hands) camera.handsStopped()
-                if (scanWanted) {
-                    scanWanted = false
-                    // A room saved earlier is looked up silently in the background (the app library opens at once);
-                    // only a fresh install with nothing saved yet gets the guided scan.
-                    val saved = room.hasSavedMap
-                    post { if (saved) it.startLocate() else it.startScan() }
-                } else if (room.hasSavedMap && !room.worldLocked) {
-                    // The camera was paused by heat in the middle of the silent room search: pick it up again.
-                    post { it.resumeFind() }
+            view.queueEvent {
+                if (!started || level >= ThermalGuard.Level.HOT) return@queueEvent
+                if (room.active || room.resume()) {
+                    scene?.environment?.select(prefs.environment)
+                    if (!prefs.hands) camera.handsStopped()
+                    if (scanWanted) {
+                        scanWanted = false
+                        val saved = room.hasSavedMap
+                        scene?.let { if (saved) it.startLocate() else it.startScan() }
+                    } else if (room.hasSavedMap && !room.worldLocked) {
+                        scene?.resumeFind()
+                    }
+                } else {
+                    runOnUiThread {
+                        roomOpened = false
+                        applyCamera()
+                    }
                 }
-                return
             }
-            roomOpened = false
+            return
         }
         val passthrough = prefs.environment == Environment.CAMERA || prefs.envImmersionPct < 100
         if (!allowed && (passthrough || prefs.hands) && level < ThermalGuard.Level.HOT)
@@ -463,15 +482,20 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         camera.setHandTrackingConfig(prefs.handTrackingConfig())
     }
 
-    private fun syncGamepadProfile() {
+    private fun syncGamepadProfile(override: ControllerProfile? = null) {
+        if (override != null) {
+            gamepad.mapper.profile = override
+            return
+        }
         val roles = StickRole.entries
-        val buttons = if (prefs.gameModeEnabled) ControllerProfile.gamingButtons() else ControllerProfile.defaultButtons()
+        val activeBtnMap = scene?.activeControllerButtons()
+            ?: if (prefs.gameModeEnabled) ControllerProfile.gamingButtons() else ControllerProfile.defaultButtons()
         gamepad.mapper.profile = ControllerProfile(
             id = if (prefs.gameModeEnabled) "gaming" else "default",
             name = if (prefs.gameModeEnabled) "Gaming" else "Default VR",
             leftStick = roles[prefs.controllerLeftStickRole.coerceIn(0, roles.lastIndex)],
             rightStick = roles[prefs.controllerRightStickRole.coerceIn(0, roles.lastIndex)],
-            buttons = buttons,
+            buttons = activeBtnMap,
             calibration = prefs.controllerCalibration(),
         )
     }
@@ -512,7 +536,6 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     override fun virtualTurn(deltaDeg: Float) {
         virtualYawDeg = ((virtualYawDeg + deltaDeg + 540f) % 360f) - 180f
-        poses.clear()
     }
 
     override fun comfortVignette(strength: Float) {
@@ -698,26 +721,26 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        gamepad.handleKeyEvent(event)?.let { (act, down) ->
-            post { it.executeInputAction(act, down) }
+        val padRes = gamepad.handleKeyEventDetailed(event)
+        if (padRes.consumed) {
+            padRes.action?.let { act -> post { it.executeInputAction(act, padRes.down) } }
             return true
         }
         val down = event.action == KeyEvent.ACTION_DOWN
-        val gamepad = event.isFromSource(InputDevice.SOURCE_GAMEPAD)
+        val fromPad = event.isFromSource(InputDevice.SOURCE_GAMEPAD) || event.isFromSource(InputDevice.SOURCE_JOYSTICK)
         when (event.keyCode) {
             // The screen is unreachable inside a headset: volume up = click (hold = drag), volume down = home view.
-            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_HEADSETHOOK -> {
+            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_HEADSETHOOK -> {
                 if (!stereo && event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) return super.dispatchKeyEvent(event)
                 if (event.repeatCount == 0) post { if (down) it.press() else it.release() }
             }
-            KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_BUTTON_Y -> {
-                if (!stereo && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) return super.dispatchKeyEvent(event)
+            KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                if (!stereo) return super.dispatchKeyEvent(event)
                 if (down && event.repeatCount == 0) post { it.onHome() }
             }
-            KeyEvent.KEYCODE_BUTTON_B -> if (down && event.repeatCount == 0) post { it.onBack() }
             KeyEvent.KEYCODE_BACK -> return super.dispatchKeyEvent(event)
             else -> {
-                if (gamepad || event.isSystem) return super.dispatchKeyEvent(event)
+                if (fromPad || event.isSystem) return super.dispatchKeyEvent(event)
                 val action = event.action; val code = event.keyCode; val meta = event.metaState
                 post { it.onKey(action, code, meta) }
             }
@@ -789,8 +812,8 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         if (!room.active) {
             // Plain real-world camera: copy the new GPU preview frame into the camera texture (no work if none arrived).
             s.environment.blitCamera(rotation)
-            // Only when the GPU preview isn't running: upload the bitmap from the simple fallback pipeline.
-            if ((prefs.environment == Environment.CAMERA || prefs.envImmersionPct < 100) && !camera.previewActive) {
+            // Only when the GPU preview isn't running: upload the bitmap only when CameraFeed delivered a new frame.
+            if ((prefs.environment == Environment.CAMERA || prefs.envImmersionPct < 100) && !camera.previewActive && camera.takeNewBitmapFrame()) {
                 synchronized(camera.lock) { camera.frame?.let(s.environment::uploadCamera) }
             }
         }
@@ -854,7 +877,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             s.setRay(-headM[8], -headM[9], -headM[10], true)
         } else aim(s)
         s.pointWithHand(headM, dt, stereo, touching)
-        s.applyControllerFrame(gamepad.mapper.sampleFrame(dt))
+        s.applyControllerFrame(gamepad.mapper.sampleFrame(dt), gamepad.mapper.rawTurnStickX())
         s.update(dt)
         if (stereo) drawStereo(s) else drawMono(s)
         fulfillVisionReadback()
@@ -879,9 +902,11 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         val now = android.os.SystemClock.uptimeMillis()
         while (roomRestarts.isNotEmpty() && now - roomRestarts.first() > 60_000) roomRestarts.removeFirst()
         roomRestarts.addLast(now)
+        val stalledMs = room.stalledFor
+        val issue = room.trackingIssue
         room.pause()
         if (roomRestarts.size < 3 && room.resume()) {
-            android.util.Log.w("Loomis", "room tracking stalled (${room.stalledFor} ms, issue=${room.trackingIssue}), restarted")
+            android.util.Log.w("Loomis", "room tracking stalled ($stalledMs ms, issue=$issue), restarted")
             return
         }
         android.util.Log.w("Loomis", "room tracking keeps stalling, switching to simple mode")
@@ -1031,7 +1056,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         val ok = r.frame(now) {
             glBindFramebuffer(GL_FRAMEBUFFER, 0)
             glViewport(0, 0, DemoRecorder.WIDTH, DemoRecorder.HEIGHT)
-            drawEye(s, -DEMO_TAN_X, -DEMO_TAN_Y, DEMO_TAN_X, DEMO_TAN_Y, 0f, demoHead)
+            drawEye(s, -DEMO_TAN_X, -DEMO_TAN_Y, DEMO_TAN_X, DEMO_TAN_Y, 0f, demoHead, viewX = 0, viewY = 0, viewW = DemoRecorder.WIDTH, viewH = DemoRecorder.HEIGHT)
         }
         if (!ok) {
             android.util.Log.w("Loomis", "could not render demo frame")

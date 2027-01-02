@@ -18,10 +18,19 @@ import kotlin.math.max
  * and Private mode is disabled.
  */
 class AiVisionEngine {
-    private val textRecognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
-    private val imageLabeler by lazy {
-        ImageLabeling.getClient(ImageLabelerOptions.Builder().setConfidenceThreshold(0.55f).build())
-    }
+    @Volatile private var textRecognizer: com.google.mlkit.vision.text.TextRecognizer? = null
+    @Volatile private var imageLabeler: com.google.mlkit.vision.label.ImageLabeler? = null
+    @Volatile private var closed = false
+
+    private fun textClient(): com.google.mlkit.vision.text.TextRecognizer =
+        textRecognizer ?: synchronized(this) {
+            textRecognizer ?: TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).also { textRecognizer = it }
+        }
+
+    private fun labelClient(): com.google.mlkit.vision.label.ImageLabeler =
+        imageLabeler ?: synchronized(this) {
+            imageLabeler ?: ImageLabeling.getClient(ImageLabelerOptions.Builder().setConfidenceThreshold(0.55f).build()).also { imageLabeler = it }
+        }
 
     data class VisionResult(
         val ocrText: String,
@@ -30,39 +39,45 @@ class AiVisionEngine {
     )
 
     fun scanTextBlocking(bitmap: Bitmap): String {
+        if (closed) return ""
+        val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return ""
         val latch = CountDownLatch(1)
-        var result = ""
+        val result = java.util.concurrent.atomic.AtomicReference("")
         runCatching {
-            textRecognizer.process(InputImage.fromBitmap(bitmap, 0))
-                .addOnSuccessListener { visionText ->
-                    result = visionText.text.trim()
+            textClient().process(InputImage.fromBitmap(copy, 0))
+                .addOnSuccessListener { visionText -> result.set(visionText.text.trim()) }
+                .addOnCompleteListener {
+                    runCatching { copy.recycle() }
                     latch.countDown()
                 }
-                .addOnFailureListener {
-                    latch.countDown()
-                }
-        }.onFailure { latch.countDown() }
+        }.onFailure {
+            runCatching { copy.recycle() }
+            latch.countDown()
+        }
         latch.await(5, TimeUnit.SECONDS)
-        return result
+        return result.get()
     }
 
     fun labelObjectsBlocking(bitmap: Bitmap): List<String> {
+        if (closed) return emptyList()
+        val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return emptyList()
         val latch = CountDownLatch(1)
-        val out = ArrayList<String>()
+        val out = java.util.concurrent.atomic.AtomicReference<List<String>>(emptyList())
         runCatching {
-            imageLabeler.process(InputImage.fromBitmap(bitmap, 0))
+            labelClient().process(InputImage.fromBitmap(copy, 0))
                 .addOnSuccessListener { labels ->
-                    for (l in labels.take(8)) {
-                        out += "${l.text} (${(l.confidence * 100f).toInt()}%)"
-                    }
+                    out.set(labels.take(8).map { l -> "${l.text} (${(l.confidence * 100f).toInt()}%)" })
+                }
+                .addOnCompleteListener {
+                    runCatching { copy.recycle() }
                     latch.countDown()
                 }
-                .addOnFailureListener {
-                    latch.countDown()
-                }
-        }.onFailure { latch.countDown() }
+        }.onFailure {
+            runCatching { copy.recycle() }
+            latch.countDown()
+        }
         latch.await(5, TimeUnit.SECONDS)
-        return out
+        return out.get()
     }
 
     fun analyzeOffline(bitmap: Bitmap): VisionResult {
@@ -88,8 +103,11 @@ class AiVisionEngine {
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 
-    fun close() {
-        runCatching { textRecognizer.close() }
-        runCatching { imageLabeler.close() }
+    fun close() = synchronized(this) {
+        closed = true
+        textRecognizer?.let { runCatching { it.close() } }
+        textRecognizer = null
+        imageLabeler?.let { runCatching { it.close() } }
+        imageLabeler = null
     }
 }

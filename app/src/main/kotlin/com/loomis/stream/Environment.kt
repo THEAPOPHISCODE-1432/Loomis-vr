@@ -153,9 +153,12 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
     val realWorld get() = shown == CAMERA
     /** Without room scanning, the camera image is head-locked. */
     val isCamera get() = shown == CAMERA && roomPano == null
+    /** True when glass panels should sample camera framing (head-locked CameraX) or neutral fallback. */
+    val isRawFallback: Boolean get() = rawCamReady && rawCamTex != 0 && roomPano == null && camTarget == null && cameraTex == 0
     val texture
         get() = when {
-            shown == CAMERA -> roomPano?.tex ?: camTarget?.tex ?: cameraTex
+            shown == CAMERA || (shown != CAMERA && effectiveImmersion <= 0.005f && hasRealWorldLayer) ->
+                roomPano?.tex ?: camTarget?.tex ?: cameraTex
             shown == CUSTOM_VIDEO || shown >= VIDEO_BASE -> videoPano?.tex ?: 0
             else -> pano?.tex ?: 0
         }
@@ -198,7 +201,8 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
                 ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
             }.getOrNull()
         } ?: return 0
-        val scaled = Bitmap.createScaledBitmap(bmp, 384, 240, true).also { if (it !== bmp) bmp.recycle() }
+        val scaled = runCatching { Bitmap.createScaledBitmap(bmp, 384, 240, true) }.getOrNull() ?: bmp
+        if (scaled !== bmp) bmp.recycle()
         return Gl.texture(scaled).also { scaled.recycle() }
     }
 
@@ -250,8 +254,14 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
         val ctx = customContext
         val uri = customUri.takeIf { it.isNotEmpty() }?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() }
         val bmp = if (ctx != null && uri != null) {
-            runCatching { ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } }
-                .onFailure { Log.e("Loomis", "custom env photo", it) }.getOrNull()
+            runCatching {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                var sample = 1
+                while (bounds.outWidth / sample > PANO_W * 2 || bounds.outHeight / sample > PANO_H * 2) sample *= 2
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            }.onFailure { Log.e("Loomis", "custom env photo", it) }.getOrNull()
         } else null
         if (bmp == null) {
             target.bind()
@@ -262,15 +272,28 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
             glBindFramebuffer(GL_FRAMEBUFFER, 0)
             glEnable(GL_BLEND)
         } else {
-            // Flip vertically to match OpenGL's bottom-up equirectangular convention (bundled assets are pre-flipped).
-            val m = android.graphics.Matrix().apply { postScale(1f, -1f) }
-            val flipped = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, false)
-            if (flipped !== bmp) bmp.recycle()
-            val full = if (flipped.width == PANO_W && flipped.height == PANO_H) flipped
-            else Bitmap.createScaledBitmap(flipped, PANO_W, PANO_H, true).also { if (it !== flipped) flipped.recycle() }
-            Gl.bind(0, target.tex)
-            GLUtils.texSubImage2D(GL_TEXTURE_2D, 0, 0, 0, full)
-            full.recycle()
+            val uploaded = runCatching {
+                val m = android.graphics.Matrix().apply { postScale(1f, -1f) }
+                val flipped = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, false)
+                if (flipped !== bmp) bmp.recycle()
+                val full = if (flipped.width == PANO_W && flipped.height == PANO_H) flipped
+                else Bitmap.createScaledBitmap(flipped, PANO_W, PANO_H, true).also { if (it !== flipped) flipped.recycle() }
+                try {
+                    Gl.bind(0, target.tex)
+                    GLUtils.texSubImage2D(GL_TEXTURE_2D, 0, 0, 0, full)
+                } finally {
+                    full.recycle()
+                }
+            }.onFailure {
+                Log.e("Loomis", "custom env photo upload", it)
+                runCatching { if (!bmp.isRecycled) bmp.recycle() }
+            }.isSuccess
+            if (!uploaded) {
+                target.bind()
+                glClearColor(0f, 0f, 0f, 1f)
+                glClear(GL_COLOR_BUFFER_BIT)
+                glBindFramebuffer(GL_FRAMEBUFFER, 0)
+            }
         }
         Gl.bind(0, target.tex)
         glGenerateMipmap(GL_TEXTURE_2D)
@@ -532,13 +555,15 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
         if (lastOwner === this) lastOwner = null
     }
 
-    /** Room scanning was disabled; the camera image is head-locked again. */
+    /** Room scanning was disabled; release the 4K room panorama FBO (~44 MB VRAM) and reset live state. */
     fun dropRoom() {
+        roomPano?.release()
         roomPano = null
         liveTexture = 0
         rawCamReady = false
         rawCamTex = 0
         roomTrackedNow = false
+        roomFrames = 0
     }
 
     /** Keeps live ARCore camera preview metadata synced even before SLAM tracking locks (prevents black startup screen). */
@@ -610,7 +635,8 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
         }
         glDisable(GL_SCISSOR_TEST)
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
-        if ((shown == CAMERA || effectiveImmersion < 0.995f) && roomFrames++ % 120 == 0) { // for glass blur and filling gaps
+        val rf = roomFrames++
+        if ((shown == CAMERA || effectiveImmersion < 0.995f) && (rf == 4 || rf % 20 == 0)) {
             Gl.bind(0, target.tex)
             glGenerateMipmap(GL_TEXTURE_2D)
         }
@@ -633,6 +659,12 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
         if (fences[pboNext] != 0L) return // previous readback not collected yet
         val target = handTarget?.takeIf { it.width == w && it.height == h } ?: Target(w, h).also { handTarget?.release(); handTarget = it }
         if (pbo[0] == 0 || pboSize != w * h * 4) {
+            for (k in 0..1) {
+                if (fences[k] != 0L) {
+                    glDeleteSync(fences[k])
+                    fences[k] = 0L
+                }
+            }
             if (pbo[0] != 0) glDeleteBuffers(2, pbo, 0)
             glGenBuffers(2, pbo, 0)
             pboSize = w * h * 4
@@ -675,8 +707,8 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
                 buffer.clear()
                 buffer.put(mapped)
                 buffer.flip()
+                glUnmapBuffer(GL_PIXEL_PACK_BUFFER)
             }
-            glUnmapBuffer(GL_PIXEL_PACK_BUFFER)
             glBindBuffer(GL_PIXEL_PACK_BUFFER, 0)
             return ok
         }
@@ -896,21 +928,22 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
         val hasReal = realTex != 0 || useRawAr
         val effImm = effectiveImmersion
         val dimScale = ImmersionBlender.roomDimScale(roomDim, safetyBreakthrough)
-        val camFade = if (shown == CAMERA && !useRawAr) fade else 1f
+        val camFade = (if (shown == CAMERA) fade else 1f)
         val realShade = camFade * (1f - 0.8f * dimNow) * dimScale * brightness.coerceIn(0.25f, 1.4f)
         val blending = shown != CAMERA && envTex != 0 && hasReal && effImm < 0.995f
-        val showRealOnly = shown == CAMERA || (hasReal && effImm <= 0.005f) || (wanted == CAMERA && useRawAr)
+        val showRealOnly = shown == CAMERA || (hasReal && effImm <= 0.005f)
 
         glDisable(GL_BLEND)
         if ((showRealOnly || blending) && useRawAr) {
-            drawRawCamera(realShade)
+            drawRawCamera(head, tan, realShade)
             glEnable(GL_BLEND)
         } else if (showRealOnly || blending) {
             sky.use()
             glUniformMatrix4fv(sky["uHead"], 1, false, head, 0)
             glUniform4fv(sky["uTan"], 1, tan, 0)
             glUniform1f(sky["uBrightness"], 1f)
-            glUniform1f(sky["uYawOffset"], yawOffsetRad)
+            // Never rotate the real-world room panorama away from drawLive() and world-locked windows.
+            glUniform1f(sky["uYawOffset"], 0f)
             glUniform2f(sky["uCamTan"], CAM_TAN_X, CAM_TAN_Y)
             glUniformMatrix4fv(sky["uCamRel"], 1, false, if (camHeadValid) camRel else IDENTITY, 0)
             Gl.bind(0, realTex)
@@ -960,12 +993,18 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
         }
     }
 
-    private fun drawRawCamera(camFade: Float) {
+    private fun drawRawCamera(head: FloatArray, tan: FloatArray, camFade: Float) {
         val painter = rawCamPainter ?: return
         painter.use()
         Gl.bind(0, rawCamTex, android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES)
         glUniform1i(painter["uTex"], 0)
         glUniform1f(painter["uFade"], camFade)
+        val hasLens = roomTrackedNow && lens[0] > 0.01f
+        glUniform1i(painter["uHasLens"], if (hasLens) 1 else 0)
+        glUniformMatrix4fv(painter["uHead"], 1, false, head, 0)
+        glUniform4fv(painter["uTan"], 1, tan, 0)
+        glUniformMatrix4fv(painter["uLive"], 1, false, live, 0)
+        glUniform4fv(painter["uLens"], 1, lens, 0)
         glUniform2f(painter["uUvOrigin"], rawUvOX, rawUvOY)
         glUniform2f(painter["uUvX"], rawUvXX, rawUvXY)
         glUniform2f(painter["uUvY"], rawUvYX, rawUvYY)

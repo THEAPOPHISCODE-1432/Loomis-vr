@@ -167,12 +167,18 @@ class GestureRegistry(
     fun cancelRecording() {
         recordingSlot = null
         recordCount = 0
+        recordingSide = HandSide.UNKNOWN
     }
+
+    private var recordingSide: HandSide = HandSide.UNKNOWN
+    private var lastTwoHandSeenAt: Long = 0L
 
     /** Feeds one sample during recording; returns the finished [CustomGestureTemplate] once enough frames are captured. */
     fun recordSample(frame: HandFrame): CustomGestureTemplate? {
         val slot = recordingSlot ?: return null
         if (frame.confidence < minConfidence) return null
+        if (recordingSide == HandSide.UNKNOWN) recordingSide = frame.side
+        else if (frame.side != HandSide.UNKNOWN && frame.side != recordingSide) return null
         val sig = frame.extensionSignature()
         for (i in 0 until 5) recordAccum[i] += sig[i]
         recordPalmSum += frame.palmFacing
@@ -184,6 +190,7 @@ class GestureRegistry(
         templates[slot] = tmpl
         recordingSlot = null
         recordCount = 0
+        recordingSide = HandSide.UNKNOWN
         return tmpl
     }
 
@@ -198,6 +205,7 @@ class GestureRegistry(
         histHead = 0
         prevSpan = -1f
         frameSince = 0L
+        lastTwoHandSeenAt = 0L
     }
 
     fun setAction(gesture: GestureType, action: VrInputAction) {
@@ -226,7 +234,7 @@ class GestureRegistry(
         recordMotion(frame.palmCenterX, frame.palmCenterY, now)
         if (!inCooldown(now, lastMotionAt, cooldownMs)) {
             val motion = detectMotion(now)
-            if (motion != GestureType.NONE) {
+            if (motion != GestureType.NONE && actionFor(motion) != VrInputAction.NONE) {
                 lastMotionAt = now
                 hasFired = true
                 lastFiredAt = now
@@ -250,7 +258,16 @@ class GestureRegistry(
             GestureType.OPEN_PALM -> GestureType.LONG_HOLD_PALM
             else -> GestureType.NONE
         }
+        val hasRegularBinding = actionFor(pose) != VrInputAction.NONE
         val hasLongBinding = longTarget != GestureType.NONE && actionFor(longTarget) != VrInputAction.NONE
+        if (!hasRegularBinding && !hasLongBinding) {
+            candidate = GestureType.NONE
+            activeCandidate = GestureType.NONE
+            holdProgress = 0f
+            regularFired = false
+            longFired = false
+            return null
+        }
         val continuingLong = pose == candidate && regularFired && !longFired && hasLongBinding
         if (!continuingLong && hasFired && now - lastFiredAt < cooldownMs) {
             holdProgress = 0f
@@ -267,12 +284,13 @@ class GestureRegistry(
         }
         val elapsed = now - candidateSince
         val scaledHold = (holdMs / sensitivity.coerceIn(0.6f, 1.8f)).toLong().coerceAtLeast(200L)
-        holdProgress = if (regularFired) ((elapsed - scaledHold).toFloat() / (longHoldMs - scaledHold).coerceAtLeast(100L)).coerceIn(0f, 1f)
+        val effLongHold = maxOf(longHoldMs, scaledHold + 400L)
+        holdProgress = if (regularFired) ((elapsed - scaledHold).toFloat() / (effLongHold - scaledHold).coerceAtLeast(100L)).coerceIn(0f, 1f)
         else (elapsed.toFloat() / scaledHold).coerceIn(0f, 1f)
 
         // Check long-hold variant while continuing to hold fist or open palm after initial fire.
         if (longFired) return null
-        if (elapsed >= longHoldMs && hasLongBinding) {
+        if (elapsed >= effLongHold && hasLongBinding) {
             longFired = true
             hasFired = true
             lastFiredAt = now
@@ -281,15 +299,17 @@ class GestureRegistry(
         }
         if (!regularFired && elapsed >= scaledHold) {
             regularFired = true
-            hasFired = true
-            lastFiredAt = now
+            if (hasRegularBinding) {
+                hasFired = true
+                lastFiredAt = now
+            }
             if (!hasLongBinding) {
                 candidate = GestureType.NONE
                 activeCandidate = GestureType.NONE
                 holdProgress = 0f
                 regularFired = false
             }
-            return emit(pose, frame.side, frame.confidence, now)
+            if (hasRegularBinding) return emit(pose, frame.side, frame.confidence, now)
         }
         return null
     }
@@ -300,22 +320,33 @@ class GestureRegistry(
         if (a.confidence < minConfidence || b.confidence < minConfidence) {
             prevSpan = -1f
             frameSince = 0L
+            lastTwoHandSeenAt = 0L
             return null
         }
-        if (inCooldown(now, twoHandLastAt, cooldownMs)) return null
         val span = hypot(a.palmCenterX - b.palmCenterX, a.palmCenterY - b.palmCenterY)
+        val staleGap = lastTwoHandSeenAt > 0L && now - lastTwoHandSeenAt > 250L
+        lastTwoHandSeenAt = now
+        if (staleGap) {
+            prevSpan = span
+            frameSince = 0L
+            return null
+        }
+        if (inCooldown(now, twoHandLastAt, cooldownMs)) {
+            prevSpan = span
+            return null
+        }
         val conf = (a.confidence + b.confidence) * 0.5f
 
         // Two-hand spread / clap detected via span velocity over consecutive frames.
         if (prevSpan >= 0f) {
             val delta = span - prevSpan
             val threshold = (0.14f / sensitivity.coerceIn(0.6f, 1.8f))
-            if (delta > threshold && span > 0.42f) {
+            if (delta > threshold && span > 0.42f && actionFor(GestureType.TWO_HAND_SPREAD) != VrInputAction.NONE) {
                 twoHandLastAt = now
                 prevSpan = span
                 return emit(GestureType.TWO_HAND_SPREAD, HandSide.UNKNOWN, conf, now)
             }
-            if (delta < -threshold && span < 0.16f) {
+            if (delta < -threshold && span < 0.16f && actionFor(GestureType.TWO_HAND_CLOSE) != VrInputAction.NONE) {
                 twoHandLastAt = now
                 prevSpan = span
                 return emit(GestureType.TWO_HAND_CLOSE, HandSide.UNKNOWN, conf, now)
@@ -326,7 +357,7 @@ class GestureRegistry(
         // Two-hand camera frame (both hands show index + thumb extended, L-shape, moderate distance).
         val aFrame = a.fingers[0].isExtended && a.fingers[1].isExtended && a.fingers[2].isCurled && a.fingers[3].isCurled
         val bFrame = b.fingers[0].isExtended && b.fingers[1].isExtended && b.fingers[2].isCurled && b.fingers[3].isCurled
-        if (aFrame && bFrame && span in 0.22f..0.72f) {
+        if (aFrame && bFrame && span in 0.22f..0.72f && actionFor(GestureType.TWO_HAND_FRAME) != VrInputAction.NONE) {
             if (frameSince == 0L) frameSince = now
             else if (now - frameSince >= holdMs) {
                 twoHandLastAt = now
@@ -424,6 +455,7 @@ class GestureRegistry(
         var best: GestureType? = null
         var bestDist = Float.MAX_VALUE
         for (tmpl in templates.values) {
+            if (actionFor(tmpl.slot) == VrInputAction.NONE) continue
             if (tmpl.requirePalmUp && frame.palmFacing < 0.35f) continue
             val d = HandKinematics.signatureDistance(sig, tmpl.extensions)
             if (d <= tmpl.maxDistance && d < bestDist) {

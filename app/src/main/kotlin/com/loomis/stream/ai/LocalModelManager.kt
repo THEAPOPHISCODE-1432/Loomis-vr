@@ -18,6 +18,7 @@ object LocalModelManager {
     private const val TAG = "LoomisModelMgr"
     private const val MIN_HEADROOM_BYTES = 256L * 1024L * 1024L
     private val cancelFlag = AtomicBoolean(false)
+    @Volatile private var activeConn: HttpURLConnection? = null
     private val extractLock = Any()
 
     data class Progress(
@@ -30,11 +31,15 @@ object LocalModelManager {
 
     fun cancelActiveDownload() {
         cancelFlag.set(true)
+        val c = activeConn
+        activeConn = null
+        if (c != null) Thread({ runCatching { c.disconnect() } }, "loomis-dl-cancel").apply { isDaemon = true }.start()
     }
 
     fun installedFile(context: Context, spec: LocalModelSpec): File? {
         val f = File(LocalLlamaBridge.modelsDir(context), spec.fileName)
-        return f.takeIf { it.isFile && it.length() >= spec.sizeBytes / 2 }
+        val okSize = if (spec.sizeBytes > 0L) f.length() == spec.sizeBytes else f.length() > 1024L * 1024L
+        return f.takeIf { it.isFile && okSize }
     }
 
     fun installedFiles(context: Context): List<File> =
@@ -176,11 +181,22 @@ object LocalModelManager {
             setRequestProperty("User-Agent", "LoomisVR/1.2")
             if (existing > 0L) setRequestProperty("Range", "bytes=$existing-")
         }
+        activeConn = conn
         try {
             val code = conn.responseCode
-            if (code == HttpURLConnection.HTTP_OK && existing > 0L) {
+            if (code == 416) {
+                tmp.delete()
+                error("Partial download expired (reset); tap Download to retry")
+            } else if (code == HttpURLConnection.HTTP_OK && existing > 0L) {
                 existing = 0L
                 tmp.delete()
+            } else if (code == HttpURLConnection.HTTP_PARTIAL && existing > 0L) {
+                val range = conn.getHeaderField("Content-Range").orEmpty()
+                if (!range.startsWith("bytes $existing-")) {
+                    existing = 0L
+                    tmp.delete()
+                    error("Server sent mismatched resume range; tap Download to retry")
+                }
             } else if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
                 error("Download server returned HTTP $code")
             }
@@ -213,7 +229,12 @@ object LocalModelManager {
                     }
                 }
             }
-            verifyGgufHeader(tmp)
+            try {
+                verifyGgufHeader(tmp)
+            } catch (e: Exception) {
+                tmp.delete()
+                throw e
+            }
             onProgress(Progress(spec, 99, "Verifying SHA-256…"))
             val hash = sha256Of(tmp)
             if (!LocalModelCatalog.matchesSha256(hash, spec.sha256)) {
@@ -227,6 +248,7 @@ object LocalModelManager {
             onProgress(Progress(spec, 100, "Installed ${spec.displayName}", done = true))
             dest
         } finally {
+            if (activeConn === conn) activeConn = null
             conn.disconnect()
         }
     }.onFailure { e ->

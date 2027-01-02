@@ -27,9 +27,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import com.loomis.stream.ai.AiBackend
 import com.loomis.stream.ai.AiCommandParser
 import com.loomis.stream.ai.AiKeyVault
 import com.loomis.stream.ai.AiMode
+import com.loomis.stream.ai.AiRouteInput
+import com.loomis.stream.ai.AiRouter
+import com.loomis.stream.ai.AiTask
 import com.loomis.stream.ai.CloudAiClient
 import com.loomis.stream.ai.CloudProvider
 import com.loomis.stream.ai.LocalLlamaBridge
@@ -46,6 +50,7 @@ import com.loomis.stream.config.ReticleShape
 import com.loomis.stream.config.TurnMode
 import com.loomis.stream.config.UiThemePreset
 import com.loomis.stream.config.WindowAnchorMode
+import com.loomis.stream.input.ControllerProfile
 import com.loomis.stream.input.GamepadManager
 import com.loomis.stream.input.StickRole
 import rikka.shizuku.Shizuku
@@ -84,40 +89,51 @@ class StartActivity : ComponentActivity() {
     private var profileStatus: String? = null
     private var statusMessage: String? = null
     private val aiExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val dlExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    @Volatile private var activeQuickCloud: CloudAiClient? = null
+    private fun uiAlive() = !isFinishing && !isDestroyed
 
     private val exportProfilesDoc = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) {
-            runCatching {
-                val items = ProfileStore.importJson(prefs.interactionProfilesJson).getOrNull()?.profiles ?: ProfileStore.builtIns()
-                val json = ProfileStore.exportJson(items, prefs.activeProfileId)
-                contentResolver.openOutputStream(uri)?.use { out -> out.write(json.toByteArray(Charsets.UTF_8)) }
-                    ?: error("Couldn't open file for export")
-            }.onSuccess {
-                profileStatus = "Exported interaction profiles JSON"
-            }.onFailure { e ->
-                profileStatus = "Export failed: ${e.message}"
+            dlExecutor.execute {
+                val msg = runCatching {
+                    val items = ProfileStore.importJson(prefs.interactionProfilesJson).getOrNull()?.profiles ?: ProfileStore.builtIns()
+                    val json = ProfileStore.exportJson(items, prefs.activeProfileId)
+                    contentResolver.openOutputStream(uri)?.use { out -> out.write(json.toByteArray(Charsets.UTF_8)) }
+                        ?: error("Couldn't open file for export")
+                    "Exported interaction profiles JSON"
+                }.getOrElse { e -> "Export failed: ${e.message}" }
+                runOnUiThread { if (uiAlive()) { profileStatus = msg; render() } }
             }
-            render()
         }
     }
 
     private val importProfilesDoc = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching {
-                val raw = contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
-                    ?: error("Couldn't read file")
-                val bundle = ProfileStore.importJson(raw).getOrThrow()
-                prefs.interactionProfilesJson = ProfileStore.exportJson(bundle.profiles, bundle.activeId)
-                prefs.activeProfileId = bundle.activeId
-                bundle.profiles.firstOrNull { it.id == bundle.activeId }?.let(::applyProfileToPrefs)
-                val mig = bundle.migratedFrom?.let { " (migrated v$it -> v${bundle.schemaVersion})" }.orEmpty()
-                "Imported ${bundle.profiles.size} profiles$mig"
-            }.onSuccess { msg ->
-                profileStatus = msg
-            }.onFailure { e ->
-                profileStatus = "Invalid JSON: ${e.message}"
+            dlExecutor.execute {
+                val msg = runCatching {
+                    val raw = contentResolver.openInputStream(uri)?.use { input ->
+                        val buf = java.io.ByteArrayOutputStream()
+                        val chunk = ByteArray(16 * 1024)
+                        var total = 0
+                        while (true) {
+                            val n = input.read(chunk)
+                            if (n < 0) break
+                            total += n
+                            if (total > 2 * 1024 * 1024) error("Profile JSON exceeds 2 MB limit")
+                            buf.write(chunk, 0, n)
+                        }
+                        buf.toString("UTF-8")
+                    } ?: error("Couldn't read file")
+                    val bundle = ProfileStore.importJson(raw).getOrThrow()
+                    prefs.interactionProfilesJson = ProfileStore.exportJson(bundle.profiles, bundle.activeId)
+                    prefs.activeProfileId = bundle.activeId
+                    bundle.profiles.firstOrNull { it.id == bundle.activeId }?.let(::applyProfileToPrefs)
+                    val mig = bundle.migratedFrom?.let { " (migrated v$it -> v${bundle.schemaVersion})" }.orEmpty()
+                    "Imported ${bundle.profiles.size} profiles$mig"
+                }.getOrElse { e -> "Invalid JSON: ${e.message}" }
+                runOnUiThread { if (uiAlive()) { profileStatus = msg; render() } }
             }
-            render()
         }
     }
 
@@ -132,13 +148,13 @@ class StartActivity : ComponentActivity() {
             aiModelStatus = "Importing $name"
             aiProgressPct = 0
             render()
-            aiExecutor.execute {
+            dlExecutor.execute {
                 try {
                     val file = LocalLlamaBridge.importModel(this, uri, name) { pct ->
                         if (pct % 5 == 0 || pct == 100) {
                             aiProgressPct = pct
                             aiModelStatus = "Importing $name ($pct%)"
-                            runOnUiThread(::updateAiProgressUi)
+                            runOnUiThread { if (uiAlive()) updateAiProgressUi() }
                         }
                     }
                     prefs.aiLocalModelPath = file.absolutePath
@@ -149,7 +165,7 @@ class StartActivity : ComponentActivity() {
                     aiProgressPct = null
                     aiModelStatus = e.message ?: "Failed to import GGUF model"
                 }
-                runOnUiThread(::render)
+                runOnUiThread { if (uiAlive()) render() }
             }
         }
     }
@@ -252,7 +268,12 @@ class StartActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        header.addView(statusStrip, params(bottom = 12))
+        val statusScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(statusStrip, WRAP_CONTENT, WRAP_CONTENT)
+        }
+        header.addView(statusScroll, params(bottom = 12))
         tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -309,18 +330,19 @@ class StartActivity : ComponentActivity() {
         }
         // Automatically unpack a preloaded bundled GGUF model (e.g., Qwen3 0.6B Q4_K_M) in the background on first launch.
         if (prefs.aiLocalModelPath.isEmpty() || !File(prefs.aiLocalModelPath).isFile) {
-            aiExecutor.execute {
+            dlExecutor.execute {
                 val unpacked = LocalModelManager.ensureBundledModel(this, prefs) { p ->
                     aiProgressPct = if (p.done || p.error != null) null else p.percent
                     aiModelStatus = p.error ?: p.message
                     runOnUiThread {
+                        if (!uiAlive()) return@runOnUiThread
                         if (p.done || p.error != null) render() else updateAiProgressUi()
                     }
                 }
                 if (unpacked != null) {
                     aiProgressPct = null
                     aiModelStatus = "Preloaded ready: ${unpacked.name}"
-                    runOnUiThread(::render)
+                    runOnUiThread { if (uiAlive()) render() }
                 }
             }
         }
@@ -343,7 +365,10 @@ class StartActivity : ComponentActivity() {
         Shizuku.removeBinderDeadListener(binderDead)
         Shizuku.removeRequestPermissionResultListener(permission)
         LocalModelManager.cancelActiveDownload()
+        activeQuickCloud?.cancel()
+        LocalLlamaBridge.cancel()
         aiExecutor.shutdownNow()
+        dlExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -440,6 +465,8 @@ class StartActivity : ComponentActivity() {
             val selected = tab == activeTab
             val view = label(tab.label, 13f, if (selected) 500 else 400, if (selected) TEXT else TEXT_2).apply {
                 gravity = Gravity.CENTER
+                isSingleLine = true
+                ellipsize = android.text.TextUtils.TruncateAt.END
                 minHeight = dp(36)
                 background = if (selected) GradientDrawable().apply {
                     cornerRadius = dp(8).toFloat()
@@ -520,13 +547,20 @@ class StartActivity : ComponentActivity() {
                         gravity = Gravity.CENTER_VERTICAL
                         setPadding(0, dp(4), 0, dp(4))
                     }
-                    row.addView(pill("${if (active) "Active: " else ""}${rp.name} (${rp.wallCount}p)", if (active) Pill.Primary else Pill.Tinted) {
+                    row.addView(pill("${if (active) "Active: " else ""}${rp.name} (${rp.wallCount} surf)", if (active) Pill.Primary else Pill.Tinted) {
                         SpatialStore.switchRoom(this@StartActivity, rp.id)
                         render()
                     }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
                     row.addView(pill("Delete", Pill.Tinted) {
-                        SpatialStore.deleteRoom(this@StartActivity, rp.id)
-                        render()
+                        android.app.AlertDialog.Builder(this@StartActivity)
+                            .setTitle("Delete ${rp.name}?")
+                            .setMessage("This removes its saved surfaces and window placements.")
+                            .setPositiveButton("Delete") { _, _ ->
+                                SpatialStore.deleteRoom(this@StartActivity, rp.id)
+                                render()
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
                     }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { minimumWidth = dp(72) })
                     addView(row)
                 }
@@ -667,10 +701,15 @@ class StartActivity : ComponentActivity() {
                             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
                         }
                         btns.addView(pill("Delete", Pill.Tinted) {
-                            LocalLlamaBridge.deleteModelFile(installed.absolutePath)
+                            val delPath = installed.absolutePath
                             if (active) { prefs.aiLocalModelPath = ""; prefs.aiLocalModelName = "" }
-                            aiModelStatus = "Deleted ${spec.displayName}"
+                            aiModelStatus = "Deleting ${spec.displayName}…"
                             render()
+                            dlExecutor.execute {
+                                LocalLlamaBridge.deleteModelFile(delPath)
+                                aiModelStatus = "Deleted ${spec.displayName}"
+                                runOnUiThread { if (uiAlive()) render() }
+                            }
                         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                     }
                     else -> btns.addView(pill("Download (${spec.sizeMb} MB)", Pill.Tinted) { startModelDownload(spec) },
@@ -691,8 +730,15 @@ class StartActivity : ComponentActivity() {
             addView(body("Send a real prompt to your active local Qwen3 model or configured cloud key without entering VR."))
             val promptInput = field("Ask Loomis something")
             addView(promptInput, params(bottom = 8))
-            addView(pill(if (aiTestBusy) "Thinking" else "Run prompt", if (aiTestBusy) Pill.Tinted else Pill.Primary) {
-                if (aiTestBusy) return@pill
+            addView(pill(if (aiTestBusy) "Cancel" else "Run prompt", if (aiTestBusy) Pill.Tinted else Pill.Primary) {
+                if (aiTestBusy) {
+                    activeQuickCloud?.cancel()
+                    LocalLlamaBridge.cancel()
+                    aiTestReply = "Cancelled"
+                    aiTestBusy = false
+                    render()
+                    return@pill
+                }
                 val q = promptInput.text.toString().trim()
                 if (q.isEmpty()) return@pill
                 runQuickAiTest(q)
@@ -750,10 +796,15 @@ class StartActivity : ComponentActivity() {
             keyBtns.addView(pill("Save keys", Pill.Tinted) {
                 val k1 = openAiInput.text.toString().trim()
                 val k2 = geminiInput.text.toString().trim()
-                if (k1.isNotEmpty()) aiVault.openAiKey = k1
-                if (k2.isNotEmpty()) aiVault.geminiKey = k2
+                if (k1.isEmpty() && k2.isEmpty()) {
+                    Toast.makeText(this@StartActivity, "Enter an API key first", Toast.LENGTH_SHORT).show()
+                    return@pill
+                }
+                val ok1 = if (k1.isNotEmpty()) aiVault.saveOpenAiKey(k1) else true
+                val ok2 = if (k2.isNotEmpty()) aiVault.saveGeminiKey(k2) else true
                 openAiInput.setText(""); geminiInput.setText("")
-                Toast.makeText(this@StartActivity, "API keys saved", Toast.LENGTH_SHORT).show()
+                val msg = if (ok1 && ok2) "API keys saved" else "Keystore error — failed to save key"
+                Toast.makeText(this@StartActivity, msg, Toast.LENGTH_SHORT).show()
                 render()
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
             keyBtns.addView(pill("Clear keys", Pill.Tinted) {
@@ -771,16 +822,17 @@ class StartActivity : ComponentActivity() {
         aiProgressPct = 0
         aiModelStatus = "Connecting to Hugging Face"
         render()
-        aiExecutor.execute {
+        dlExecutor.execute {
             LocalModelManager.downloadModel(this, spec, prefs) { p ->
                 aiProgressPct = if (p.done || p.error != null) null else p.percent
                 aiModelStatus = p.error ?: p.message
                 runOnUiThread {
+                    if (!uiAlive()) return@runOnUiThread
                     if (p.done || p.error != null) render() else updateAiProgressUi()
                 }
             }
             aiActiveDownloadId = null
-            runOnUiThread(::render)
+            runOnUiThread { if (uiAlive()) render() }
         }
     }
 
@@ -790,38 +842,56 @@ class StartActivity : ComponentActivity() {
         render()
         aiExecutor.execute {
             val out = try {
-                val preferOffline = prefs.aiPrivateMode || prefs.aiMode == AiMode.OFFLINE.ordinal ||
-                    (prefs.aiMode == AiMode.AUTO.ordinal && prefs.aiLocalModelPath.isNotEmpty() && !aiVault.hasOpenAiKey() && !aiVault.hasGeminiKey())
-                if (preferOffline) {
-                    val path = prefs.aiLocalModelPath
-                    if (path.isEmpty() || !File(path).isFile) "No local model installed yet. Download or unpack Qwen3 above."
-                    else {
-                        val hw = SnapdragonMonitor(this).snapshot(ThermalGuard.Level.COOL)
-                        val plan = SnapdragonOptimizer.plan(hw, prefs.aiCtxSize, prefs.aiTargetThreads, prefs.aiUseGpuOffload)
-                        if (!LocalLlamaBridge.isLoaded() && !LocalLlamaBridge.loadModel(path, plan)) {
+                val mon = SnapdragonMonitor(this)
+                val hw = mon.snapshot(ThermalGuard.Level.COOL, allowProbe = true)
+                val localPath = prefs.aiLocalModelPath
+                val localReady = localPath.isNotEmpty() && File(localPath).isFile
+                val decision = AiRouter.decide(
+                    AiRouteInput(
+                        mode = AiMode.fromIndex(prefs.aiMode),
+                        privateMode = prefs.aiPrivateMode,
+                        task = AiTask.CHAT,
+                        online = mon.isOnline(),
+                        localReady = localReady,
+                        hasOpenAiKey = aiVault.hasOpenAiKey(),
+                        hasGeminiKey = aiVault.hasGeminiKey(),
+                        preferredCloud = CloudProvider.fromIndex(prefs.aiCloudProvider),
+                        cloudVisionConsent = prefs.aiCloudVisionConsent,
+                        hasImage = false,
+                        lowMemoryCritical = hw.lowMemory || hw.availRamMb < SnapdragonOptimizer.UNLOAD_RAM_FLOOR_MB,
+                        thermalCritical = false,
+                    ),
+                )
+                when (decision.backend) {
+                    AiBackend.LOCAL_QWEN -> {
+                        val sizeBytes = File(localPath).length()
+                        val plan = SnapdragonOptimizer.plan(hw, prefs.aiCtxSize, prefs.aiTargetThreads, prefs.aiUseGpuOffload, sizeBytes)
+                        if (!LocalLlamaBridge.isLoaded() && !LocalLlamaBridge.loadModel(localPath, plan)) {
                             plan.denyReason ?: "Could not load local model (check free RAM or native lib)."
                         } else {
                             LocalLlamaBridge.generate(AiCommandParser.VR_SYSTEM_PROMPT, prompt, maxTokens = 140)
                         }
                     }
-                } else {
-                    val cloud = CloudAiClient()
-                    val useOpenAi = prefs.aiCloudProvider == CloudProvider.OPENAI.ordinal && aiVault.hasOpenAiKey()
-                    val resp = if (useOpenAi) {
-                        cloud.callOpenAi(aiVault.openAiKey, prefs.aiOpenAiModel, AiCommandParser.VR_SYSTEM_PROMPT, prompt)
-                    } else if (aiVault.hasGeminiKey()) {
-                        cloud.callGemini(aiVault.geminiKey, prefs.aiGeminiModel, AiCommandParser.VR_SYSTEM_PROMPT, prompt)
-                    } else {
-                        cloud.callOpenAi(aiVault.openAiKey, prefs.aiOpenAiModel, AiCommandParser.VR_SYSTEM_PROMPT, prompt)
+                    AiBackend.OPENAI -> {
+                        val cloud = CloudAiClient().also { activeQuickCloud = it }
+                        val resp = cloud.callOpenAi(aiVault.openAiKey, prefs.aiOpenAiModel, AiCommandParser.VR_SYSTEM_PROMPT, prompt)
+                        activeQuickCloud = null
+                        if (resp.ok) "${resp.backend.label}: ${resp.text}" else resp.error ?: "OpenAI request failed"
                     }
-                    if (resp.ok) "${resp.backend.label}: ${resp.text}" else resp.error ?: "Cloud request failed"
+                    AiBackend.GEMINI -> {
+                        val cloud = CloudAiClient().also { activeQuickCloud = it }
+                        val resp = cloud.callGemini(aiVault.geminiKey, prefs.aiGeminiModel, AiCommandParser.VR_SYSTEM_PROMPT, prompt)
+                        activeQuickCloud = null
+                        if (resp.ok) "${resp.backend.label}: ${resp.text}" else resp.error ?: "Gemini request failed"
+                    }
+                    AiBackend.NONE -> decision.reason
                 }
             } catch (e: Exception) {
                 e.message ?: "Error running prompt"
             }
             aiTestReply = out
             aiTestBusy = false
-            runOnUiThread(::render)
+            runOnUiThread { if (uiAlive()) render() }
         }
     }
 
@@ -860,24 +930,27 @@ class StartActivity : ComponentActivity() {
             addView(body("Supports Xbox, PlayStation, Switch and generic HID controllers. Battery and rumble appear only when exposed by Android."))
             addView(label(gamepadManager.statusSummary(), 13f, 500, TEXT_2).apply { setPadding(0, 0, 0, dp(12)) })
             val roles = StickRole.entries
+            fun stickRoleGrid(selectedIdx: Int, onPick: (Int) -> Unit) {
+                roles.chunked(3).forEachIndexed { rIdx, chunk ->
+                    val row = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                    chunk.forEachIndexed { idx, r ->
+                        val shortLbl = when (r) {
+                            StickRole.TURN -> "Turn"
+                            StickRole.MOVE_WINDOW -> "Move"
+                            else -> r.label.substringBefore(' ')
+                        }
+                        val ord = r.ordinal
+                        row.addView(pill(shortLbl, if (selectedIdx == ord) Pill.Primary else Pill.Tinted) {
+                            onPick(ord); render()
+                        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < chunk.lastIndex) rightMargin = dp(4) })
+                    }
+                    addView(row, params(bottom = if (rIdx == 0) 4 else 12))
+                }
+            }
             addView(label("Left stick role", 13f, 500, TEXT_3).apply { setPadding(0, dp(4), 0, dp(8)) })
-            val lRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            roles.take(4).forEachIndexed { idx, r ->
-                val shortLbl = if (r == StickRole.TURN) "Turn" else r.label.substringBefore(' ')
-                lRow.addView(pill(shortLbl, if (prefs.controllerLeftStickRole == idx) Pill.Primary else Pill.Tinted) {
-                    prefs.controllerLeftStickRole = idx; render()
-                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < 3) rightMargin = dp(4) })
-            }
-            addView(lRow, params(bottom = 12))
+            stickRoleGrid(prefs.controllerLeftStickRole) { prefs.controllerLeftStickRole = it }
             addView(label("Right stick role", 13f, 500, TEXT_3).apply { setPadding(0, dp(4), 0, dp(8)) })
-            val rRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            roles.take(4).forEachIndexed { idx, r ->
-                val shortLbl = if (r == StickRole.TURN) "Turn" else r.label.substringBefore(' ')
-                rRow.addView(pill(shortLbl, if (prefs.controllerRightStickRole == idx) Pill.Primary else Pill.Tinted) {
-                    prefs.controllerRightStickRole = idx; render()
-                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx < 3) rightMargin = dp(4) })
-            }
-            addView(rRow, params(bottom = 8))
+            stickRoleGrid(prefs.controllerRightStickRole) { prefs.controllerRightStickRole = it }
             addView(sliderRow("Left stick deadzone", prefs.controllerLeftDeadzonePct, 2, 45, { "$it%" }) { prefs.controllerLeftDeadzonePct = it })
             addView(sliderRow("Right stick deadzone", prefs.controllerRightDeadzonePct, 2, 45, { "$it%" }) { prefs.controllerRightDeadzonePct = it })
             addView(sliderRow("Stick sensitivity", prefs.controllerSensitivityPct, 40, 250, { "$it%" }) { prefs.controllerSensitivityPct = it })
@@ -888,6 +961,7 @@ class StartActivity : ComponentActivity() {
             addView(divider())
             addView(toggleRow("Controller haptics", prefs.controllerHaptics) { prefs.controllerHaptics = it })
             addView(pill("Test rumble", Pill.Tinted) {
+                gamepadManager.mapper.profile = ControllerProfile(calibration = prefs.controllerCalibration())
                 val ok = gamepadManager.vibrate(60L, 180)
                 Toast.makeText(this@StartActivity, if (ok) "Rumble sent" else "No haptic motor exposed", Toast.LENGTH_SHORT).show()
             }, params(top = 8))
@@ -1069,6 +1143,20 @@ class StartActivity : ComponentActivity() {
         prefs.defaultOpacityPct = p.defaultOpacityPct
         prefs.defaultDpi = p.defaultDpi
         prefs.gameModeEnabled = p.kind == ProfileKind.GAMING
+        val cp = p.controllerProfile
+        prefs.controllerLeftStickRole = cp.leftStick.ordinal
+        prefs.controllerRightStickRole = cp.rightStick.ordinal
+        prefs.controllerLeftDeadzonePct = (cp.calibration.leftDeadzone * 100f).toInt().coerceIn(2, 45)
+        prefs.controllerRightDeadzonePct = (cp.calibration.rightDeadzone * 100f).toInt().coerceIn(2, 45)
+        prefs.controllerSensitivityPct = (cp.calibration.stickSensitivity * 100f).toInt().coerceIn(40, 250)
+        prefs.controllerInvertLeftY = cp.calibration.invertLeftY
+        prefs.controllerInvertRightY = cp.calibration.invertRightY
+        prefs.controllerHaptics = cp.calibration.hapticsEnabled
+        val existing = ProfileStore.importJson(prefs.interactionProfilesJson).getOrNull()?.profiles?.toMutableList()
+            ?: ProfileStore.builtIns().toMutableList()
+        val idx = existing.indexOfFirst { it.id == p.id }
+        if (idx >= 0) existing[idx] = p else existing.add(p)
+        prefs.interactionProfilesJson = ProfileStore.exportJson(existing, p.id)
     }
 
     private fun enter(stereo: Boolean) {

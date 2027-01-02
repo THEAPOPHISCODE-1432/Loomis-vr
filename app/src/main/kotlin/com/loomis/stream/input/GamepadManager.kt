@@ -94,7 +94,7 @@ class GamepadManager(
     }
 
     fun handleMotionEvent(event: MotionEvent): List<Pair<VrInputAction, Boolean>> {
-        if (!isGamepadMotion(event)) return emptyList()
+        if (event.actionMasked != MotionEvent.ACTION_MOVE || !isGamepadMotion(event)) return emptyList()
         activeDeviceId = event.deviceId
         lastEventTimeMs = event.eventTime
         mapper.setAxis(ControllerAxis.LEFT_X, event.getAxisValue(MotionEvent.AXIS_X))
@@ -110,21 +110,24 @@ class GamepadManager(
         return mapper.consumeAxisButtons()
     }
 
-    fun handleKeyEvent(event: KeyEvent): Pair<VrInputAction, Boolean>? {
-        val button = mapKeyCode(event.keyCode) ?: return null
-        if (!isGamepadEvent(event) && event.keyCode != KeyEvent.KEYCODE_DPAD_UP &&
-            event.keyCode != KeyEvent.KEYCODE_DPAD_DOWN &&
-            event.keyCode != KeyEvent.KEYCODE_DPAD_LEFT &&
-            event.keyCode != KeyEvent.KEYCODE_DPAD_RIGHT
-        ) {
-            return null
-        }
+    /** Result of dispatching a key event: [consumed] is true for any gamepad button (even mapped to NONE/repeat). */
+    data class KeyResult(val consumed: Boolean, val action: VrInputAction? = null, val down: Boolean = false)
+
+    fun handleKeyEventDetailed(event: KeyEvent): KeyResult {
+        if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return KeyResult(false)
+        val button = mapKeyCode(event.keyCode) ?: return KeyResult(false)
+        if (!isGamepadEvent(event)) return KeyResult(false)
         activeDeviceId = event.deviceId
         lastEventTimeMs = event.eventTime
         val down = event.action == KeyEvent.ACTION_DOWN
-        if (down && event.repeatCount > 0) return null
-        val act = mapper.onButton(button, down) ?: return null
-        return act to down
+        if (down && event.repeatCount > 0) return KeyResult(true)
+        val act = mapper.onButton(button, down)
+        return KeyResult(true, act, down)
+    }
+
+    fun handleKeyEvent(event: KeyEvent): Pair<VrInputAction, Boolean>? {
+        val r = handleKeyEventDetailed(event)
+        return r.action?.let { it to r.down }
     }
 
     /** Triggers a short haptic pulse on the active controller if it exposes a vibrator through Android. */

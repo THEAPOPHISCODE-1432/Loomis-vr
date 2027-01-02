@@ -69,6 +69,9 @@ object LocalLlamaBridge {
 
     fun modelInfo(): String = if (!isNativeAvailable) "" else runCatching { nativeModelInfo() }.getOrDefault("")
 
+    @Volatile var loadedPath: String = ""
+        private set
+
     fun loadModel(path: String, plan: ModelLoadPlan): Boolean {
         if (!isNativeAvailable || !plan.allowed) return false
         val f = File(path)
@@ -81,10 +84,11 @@ object LocalLlamaBridge {
         }.getOrElse {
             Log.e(TAG, "nativeLoadModel failed", it)
             false
-        }
+        }.also { ok -> if (ok) loadedPath = f.absolutePath else if (loadedPath == f.absolutePath) loadedPath = "" }
     }
 
     fun unloadModel() {
+        loadedPath = ""
         if (!isNativeAvailable) return
         runCatching { nativeUnloadModel() }
     }
@@ -169,6 +173,7 @@ object LocalLlamaBridge {
                 tmp.delete()
                 throw IllegalArgumentException("Selected file is not a valid GGUF model")
             }
+            if (loadedPath == dest.absolutePath) unloadModel()
             if (dest.exists()) dest.delete()
             if (!tmp.renameTo(dest)) {
                 tmp.copyTo(dest, overwrite = true)
@@ -184,7 +189,7 @@ object LocalLlamaBridge {
 
     fun deleteModelFile(path: String): Boolean {
         if (path.isEmpty()) return false
-        unloadModel()
+        if (loadedPath == File(path).absolutePath) unloadModel()
         return runCatching { File(path).takeIf { it.isFile }?.delete() == true }.getOrDefault(false)
     }
 }

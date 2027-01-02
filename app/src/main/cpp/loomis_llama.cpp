@@ -120,30 +120,51 @@ size_t utf8_complete_len(const std::string & s) {
     return (n - (i - 1) >= expected) ? n : (i - 1);
 }
 
-// Replaces invalid trailing/isolated UTF-8 bytes so ART NewStringUTF stays safe.
+static void append_surrogate_cesu8(std::string & out, uint32_t u16) {
+    out.push_back(static_cast<char>(0xE0 | (u16 >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((u16 >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (u16 & 0x3F)));
+}
+
+// Encodes valid Unicode into ART Modified UTF-8 (CESU-8) and drops invalid/NUL bytes so NewStringUTF never aborts.
 std::string sanitize_utf8(const std::string & in) {
     std::string out;
     out.reserve(in.size());
     size_t i = 0;
     while (i < in.size()) {
         unsigned char c = static_cast<unsigned char>(in[i]);
-        if (c < 0x80) {
+        if (c == 0x00) {
+            ++i;
+        } else if (c < 0x80) {
             out.push_back(static_cast<char>(c));
             ++i;
-        } else if ((c & 0xE0) == 0xC0 && i + 1 < in.size() &&
+        } else if (c >= 0xC2 && c <= 0xDF && i + 1 < in.size() &&
                    (static_cast<unsigned char>(in[i + 1]) & 0xC0) == 0x80) {
             out.append(in, i, 2);
             i += 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < in.size() &&
+        } else if (c >= 0xE0 && c <= 0xEF && i + 2 < in.size() &&
                    (static_cast<unsigned char>(in[i + 1]) & 0xC0) == 0x80 &&
                    (static_cast<unsigned char>(in[i + 2]) & 0xC0) == 0x80) {
-            out.append(in, i, 3);
+            uint32_t cp = ((c & 0x0F) << 12) |
+                          ((static_cast<unsigned char>(in[i + 1]) & 0x3F) << 6) |
+                          (static_cast<unsigned char>(in[i + 2]) & 0x3F);
+            if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+                out.append(in, i, 3);
+            }
             i += 3;
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < in.size() &&
+        } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < in.size() &&
                    (static_cast<unsigned char>(in[i + 1]) & 0xC0) == 0x80 &&
                    (static_cast<unsigned char>(in[i + 2]) & 0xC0) == 0x80 &&
                    (static_cast<unsigned char>(in[i + 3]) & 0xC0) == 0x80) {
-            out.append(in, i, 4);
+            uint32_t cp = ((c & 0x07) << 18) |
+                          ((static_cast<unsigned char>(in[i + 1]) & 0x3F) << 12) |
+                          ((static_cast<unsigned char>(in[i + 2]) & 0x3F) << 6) |
+                          (static_cast<unsigned char>(in[i + 3]) & 0x3F);
+            if (cp >= 0x10000 && cp <= 0x10FFFF) {
+                uint32_t u = cp - 0x10000;
+                append_surrogate_cesu8(out, 0xD800 | (u >> 10));
+                append_surrogate_cesu8(out, 0xDC00 | (u & 0x3FF));
+            }
             i += 4;
         } else {
             ++i;
@@ -152,15 +173,21 @@ std::string sanitize_utf8(const std::string & in) {
     return out;
 }
 
+std::atomic<bool> g_loaded{false};
+std::atomic<uint64_t> g_cancel_gen{0};
+
 } // namespace
 
 extern "C" {
 
 JNIEXPORT jstring JNICALL
 Java_com_loomis_stream_ai_LocalLlamaBridge_nativeBackendInfo(JNIEnv * env, jclass /*clazz*/) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    ensure_backend();
-    bool gpu_offload = llama_supports_gpu_offload();
+    bool gpu_offload = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        ensure_backend();
+        gpu_offload = llama_supports_gpu_offload();
+    }
     bool has_vulkan = probe_lib("libvulkan.so") || probe_lib("/system/lib64/libvulkan.so");
     bool has_opencl = probe_lib("/vendor/lib64/libOpenCL.so") || probe_lib("libOpenCL.so");
     bool has_qnn_htp = probe_lib("/vendor/lib64/libQnnHtp.so") || probe_lib("/vendor/lib64/libcdsprpc.so");
@@ -170,7 +197,7 @@ Java_com_loomis_stream_ai_LocalLlamaBridge_nativeBackendInfo(JNIEnv * env, jclas
         << ";vulkan=" << (has_vulkan ? "1" : "0")
         << ";opencl=" << (has_opencl ? "1" : "0")
         << ";qnn_htp=" << (has_qnn_htp ? "1" : "0")
-        << ";loaded=" << (g_model != nullptr && g_ctx != nullptr ? "1" : "0");
+        << ";loaded=" << (g_loaded.load(std::memory_order_acquire) ? "1" : "0");
     return env->NewStringUTF(oss.str().c_str());
 }
 
@@ -194,6 +221,7 @@ Java_com_loomis_stream_ai_LocalLlamaBridge_nativeLoadModel(
         return JNI_FALSE;
     }
 
+    g_loaded.store(false, std::memory_order_release);
     free_locked();
 
     llama_model_params mparams = llama_model_default_params();
@@ -224,6 +252,7 @@ Java_com_loomis_stream_ai_LocalLlamaBridge_nativeLoadModel(
 
     g_loaded_path = path;
     g_n_ctx = static_cast<int32_t>(llama_n_ctx(g_ctx));
+    g_loaded.store(true, std::memory_order_release);
     LOGI("Model loaded cleanly (ctx=%d, threads=%d)", g_n_ctx, cparams.n_threads);
     return JNI_TRUE;
 }
@@ -231,15 +260,16 @@ Java_com_loomis_stream_ai_LocalLlamaBridge_nativeLoadModel(
 JNIEXPORT void JNICALL
 Java_com_loomis_stream_ai_LocalLlamaBridge_nativeUnloadModel(JNIEnv * /*env*/, jclass /*clazz*/) {
     g_cancel.store(true);
+    g_cancel_gen.fetch_add(1, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_mutex);
+    g_loaded.store(false, std::memory_order_release);
     free_locked();
     LOGI("Model unloaded");
 }
 
 JNIEXPORT jboolean JNICALL
 Java_com_loomis_stream_ai_LocalLlamaBridge_nativeIsLoaded(JNIEnv * /*env*/, jclass /*clazz*/) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return (g_model != nullptr && g_ctx != nullptr) ? JNI_TRUE : JNI_FALSE;
+    return g_loaded.load(std::memory_order_acquire) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL
@@ -262,6 +292,7 @@ Java_com_loomis_stream_ai_LocalLlamaBridge_nativeModelInfo(JNIEnv * env, jclass 
 JNIEXPORT void JNICALL
 Java_com_loomis_stream_ai_LocalLlamaBridge_nativeCancel(JNIEnv * /*env*/, jclass /*clazz*/) {
     g_cancel.store(true);
+    g_cancel_gen.fetch_add(1, std::memory_order_release);
 }
 
 JNIEXPORT jstring JNICALL
@@ -276,11 +307,14 @@ Java_com_loomis_stream_ai_LocalLlamaBridge_nativeGenerate(
     jint top_k,
     jobject callback
 ) {
+    const uint64_t my_cancel_gen = g_cancel_gen.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_model == nullptr || g_ctx == nullptr) {
         return env->NewStringUTF("ERROR: No local GGUF model loaded");
     }
-
+    if (g_cancel_gen.load(std::memory_order_acquire) != my_cancel_gen) {
+        return env->NewStringUTF("");
+    }
     g_cancel.store(false);
     std::string sys = jstring_to_std(env, jsystem);
     std::string user = jstring_to_std(env, juser);
@@ -323,7 +357,7 @@ Java_com_loomis_stream_ai_LocalLlamaBridge_nativeGenerate(
     // Feed prompt in chunks so batch capacity is never exceeded.
     const int32_t chunk = 256;
     for (int32_t off = 0; off < n_prompt; off += chunk) {
-        if (g_cancel.load()) {
+        if (g_cancel.load() || g_cancel_gen.load(std::memory_order_acquire) != my_cancel_gen) {
             llama_batch_ext_free(batch);
             return env->NewStringUTF("");
         }
@@ -366,6 +400,10 @@ Java_com_loomis_stream_ai_LocalLlamaBridge_nativeGenerate(
         jclass cb_cls = env->GetObjectClass(callback);
         if (cb_cls != nullptr) {
             on_token = env->GetMethodID(cb_cls, "onToken", "(Ljava/lang/String;)V");
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                on_token = nullptr;
+            }
             env->DeleteLocalRef(cb_cls);
         }
     }
@@ -380,9 +418,9 @@ Java_com_loomis_stream_ai_LocalLlamaBridge_nativeGenerate(
 
     char piece[256];
     for (int32_t step = 0; step < limit; ++step) {
-        if (g_cancel.load()) break;
+        if (g_cancel.load() || g_cancel_gen.load(std::memory_order_acquire) != my_cancel_gen) break;
         llama_token tok = llama_sampler_sample(smpl, g_ctx, -1);
-        if (llama_vocab_is_eog(vocab, tok)) break;
+        if (tok < 0 || llama_vocab_is_eog(vocab, tok)) break;
         llama_sampler_accept(smpl, tok);
 
         int32_t n = llama_token_to_piece(vocab, tok, piece, static_cast<int32_t>(sizeof(piece)) - 1, 0, false);
@@ -399,6 +437,10 @@ Java_com_loomis_stream_ai_LocalLlamaBridge_nativeGenerate(
                         if (jpiece != nullptr) {
                             env->CallVoidMethod(callback, on_token, jpiece);
                             env->DeleteLocalRef(jpiece);
+                            if (env->ExceptionCheck()) {
+                                env->ExceptionClear();
+                                break;
+                            }
                         }
                     }
                 }

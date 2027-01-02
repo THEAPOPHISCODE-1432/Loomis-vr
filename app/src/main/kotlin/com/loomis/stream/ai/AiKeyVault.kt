@@ -18,13 +18,18 @@ import javax.crypto.spec.GCMParameterSpec
 class AiKeyVault(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    private val lock = Any()
+
     var openAiKey: String
         get() = read(KEY_OPENAI)
-        set(value) = write(KEY_OPENAI, value.trim())
+        set(value) { write(KEY_OPENAI, value.trim()) }
 
     var geminiKey: String
         get() = read(KEY_GEMINI)
-        set(value) = write(KEY_GEMINI, value.trim())
+        set(value) { write(KEY_GEMINI, value.trim()) }
+
+    fun saveOpenAiKey(value: String): Boolean = write(KEY_OPENAI, value.trim())
+    fun saveGeminiKey(value: String): Boolean = write(KEY_GEMINI, value.trim())
 
     fun hasOpenAiKey(): Boolean = openAiKey.isNotEmpty()
     fun hasGeminiKey(): Boolean = geminiKey.isNotEmpty()
@@ -35,7 +40,7 @@ class AiKeyVault(context: Context) {
         else -> raw.take(4) + "••••" + raw.takeLast(4)
     }
 
-    fun clearAll() {
+    fun clearAll() = synchronized(lock) {
         prefs.edit().clear().apply()
     }
 
@@ -56,10 +61,10 @@ class AiKeyVault(context: Context) {
         return gen.generateKey()
     }
 
-    private fun write(name: String, value: String) {
+    private fun write(name: String, value: String): Boolean = synchronized(lock) {
         if (value.isEmpty()) {
             prefs.edit().remove(name).apply()
-            return
+            return@synchronized true
         }
         runCatching {
             val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -72,16 +77,17 @@ class AiKeyVault(context: Context) {
             System.arraycopy(ct, 0, combined, 1 + iv.size, ct.size)
             val enc = Base64.encodeToString(combined, Base64.NO_WRAP)
             prefs.edit().putString(name, enc).apply()
-        }
+            true
+        }.getOrDefault(false)
     }
 
-    private fun read(name: String): String {
-        val enc = prefs.getString(name, null) ?: return ""
-        return runCatching {
+    private fun read(name: String): String = synchronized(lock) {
+        val enc = prefs.getString(name, null) ?: return@synchronized ""
+        runCatching {
             val combined = Base64.decode(enc, Base64.NO_WRAP)
-            if (combined.size < 14) return ""
+            if (combined.size < 14) return@runCatching ""
             val ivLen = combined[0].toInt() and 0xff
-            if (ivLen < 12 || combined.size <= 1 + ivLen) return ""
+            if (ivLen < 12 || combined.size <= 1 + ivLen) return@runCatching ""
             val iv = combined.copyOfRange(1, 1 + ivLen)
             val ct = combined.copyOfRange(1 + ivLen, combined.size)
             val cipher = Cipher.getInstance(TRANSFORMATION)

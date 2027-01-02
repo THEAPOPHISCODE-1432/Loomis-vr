@@ -45,42 +45,57 @@ object SpatialStore {
     private const val BACKUP_LAYOUT = "#layout"
     private const val BACKUP_END = "#end"
 
+    private val ioLock = Any()
+
     private fun file(context: Context, name: String) = File(context.applicationContext.filesDir, name)
 
-    fun readMap(context: Context): String? = runCatching { file(context, MAP_FILE).takeIf { it.isFile }?.readText() }.getOrNull()
-    fun readLayout(context: Context): String? = runCatching { file(context, LAYOUT_FILE).takeIf { it.isFile }?.readText() }.getOrNull()
-    fun hasPrevious(context: Context): Boolean = runCatching {
-        val f = file(context, PREVIOUS_FILE)
-        f.isFile && RoomMap.parse(f.readText()) != null
-    }.getOrDefault(false)
+    private fun atomicWrite(target: File, text: String) {
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(target)) {
+            target.writeText(text)
+            tmp.delete()
+        }
+    }
+
+    fun readMap(context: Context): String? = synchronized(ioLock) { runCatching { file(context, MAP_FILE).takeIf { it.isFile }?.readText() }.getOrNull() }
+    fun readLayout(context: Context): String? = synchronized(ioLock) { runCatching { file(context, LAYOUT_FILE).takeIf { it.isFile }?.readText() }.getOrNull() }
+    fun hasPrevious(context: Context): Boolean = synchronized(ioLock) {
+        runCatching {
+            val f = file(context, PREVIOUS_FILE)
+            f.isFile && RoomMap.parse(f.readText()) != null
+        }.getOrDefault(false)
+    }
 
     /** Saves a newly scanned map. The map that was there before is kept as [PREVIOUS_FILE] so it can be recovered. */
-    fun writeMap(context: Context, text: String) {
+    fun writeMap(context: Context, text: String) = synchronized(ioLock) {
         runCatching {
             val f = file(context, MAP_FILE)
             val old = f.takeIf { it.isFile }?.readText()
-            if (old != null && old != text && RoomMap.parse(old) != null) file(context, PREVIOUS_FILE).writeText(old)
-            f.writeText(text)
+            if (old != null && old != text && RoomMap.parse(old) != null) atomicWrite(file(context, PREVIOUS_FILE), old)
+            atomicWrite(f, text)
         }
     }
 
     /** Saves the window layout; null removes it (nothing placed / room frame changed). */
-    fun writeLayout(context: Context, text: String?) {
+    fun writeLayout(context: Context, text: String?) = synchronized(ioLock) {
         runCatching {
             val f = file(context, LAYOUT_FILE)
-            if (text == null || text.isEmpty()) f.delete() else f.writeText(text)
+            if (text == null || text.isEmpty()) f.delete() else atomicWrite(f, text)
         }
     }
 
     /** Puts the map from before the last rescan back and forgets the window layout that belonged to the newer map. */
-    fun restorePrevious(context: Context): Boolean = runCatching {
-        val prev = file(context, PREVIOUS_FILE).takeIf { it.isFile }?.readText() ?: return false
-        if (RoomMap.parse(prev) == null) return false
-        file(context, MAP_FILE).writeText(prev)
-        file(context, PREVIOUS_FILE).delete()
-        file(context, LAYOUT_FILE).delete()
-        true
-    }.getOrDefault(false)
+    fun restorePrevious(context: Context): Boolean = synchronized(ioLock) {
+        runCatching {
+            val prev = file(context, PREVIOUS_FILE).takeIf { it.isFile }?.readText() ?: return@runCatching false
+            if (RoomMap.parse(prev) == null) return@runCatching false
+            atomicWrite(file(context, MAP_FILE), prev)
+            file(context, PREVIOUS_FILE).delete()
+            file(context, LAYOUT_FILE).delete()
+            true
+        }.getOrDefault(false)
+    }
 
     // ---------------------------------------------------------------- window layout
 
@@ -217,8 +232,8 @@ object SpatialStore {
         return cat
     }
 
-    fun saveCatalog(context: Context, catalog: RoomCatalog) {
-        runCatching { File(roomsDir(context), INDEX_FILE).writeText(catalog.format()) }
+    fun saveCatalog(context: Context, catalog: RoomCatalog) = synchronized(ioLock) {
+        runCatching { atomicWrite(File(roomsDir(context), INDEX_FILE), catalog.format()) }
     }
 
     /** Copies the currently active legacy `room.txt`/`layout.txt` into slot [id] and refreshes its counts. */
@@ -228,8 +243,8 @@ object SpatialStore {
         val mf = roomMapFile(context, id)
         val lf = roomLayoutFile(context, id)
         runCatching {
-            if (map != null) mf.writeText(map) else mf.delete()
-            if (!layout.isNullOrEmpty()) lf.writeText(layout) else lf.delete()
+            if (map != null) atomicWrite(mf, map) else mf.delete()
+            if (!layout.isNullOrEmpty()) atomicWrite(lf, layout) else lf.delete()
         }
     }
 
@@ -266,29 +281,31 @@ object SpatialStore {
      * Switches the active room to [id], saving the previous active slot first and copying the selected room's
      * files into `room.txt` / `layout.txt`. Returns the new room's map text (null if it's a fresh unscanned room).
      */
-    fun switchRoom(context: Context, id: String): String? {
-        val cat = loadCatalog(context)
-        val target = cat.rooms.firstOrNull { it.id == id } ?: return readMap(context)
-        // Persist whatever is currently in room.txt/layout.txt into the old active room slot.
+    fun switchRoom(context: Context, id: String): String? = synchronized(ioLock) {
+        var cat = loadCatalog(context)
+        val target = cat.rooms.firstOrNull { it.id == id } ?: return@synchronized readMap(context)
+        // Persist whatever is currently in room.txt/layout.txt into the old active room slot, then reload updated counts.
         if (cat.activeId != target.id && cat.rooms.any { it.id == cat.activeId }) {
             syncActiveSlot(context)
+            cat = loadCatalog(context)
         }
         cat.activeId = target.id
         saveCatalog(context, cat)
         val map = readRoomMap(context, target.id)
         val layout = readRoomLayout(context, target.id)
         runCatching {
-            if (map != null) file(context, MAP_FILE).writeText(map) else file(context, MAP_FILE).delete()
-            if (!layout.isNullOrEmpty()) file(context, LAYOUT_FILE).writeText(layout) else file(context, LAYOUT_FILE).delete()
+            if (map != null) atomicWrite(file(context, MAP_FILE), map) else file(context, MAP_FILE).delete()
+            if (!layout.isNullOrEmpty()) atomicWrite(file(context, LAYOUT_FILE), layout) else file(context, LAYOUT_FILE).delete()
         }
-        return map
+        map
     }
 
     /** Creates a new empty named room slot and makes it active. Returns the new [RoomProfile]. */
-    fun createRoom(context: Context, name: String): RoomProfile {
-        val cat = loadCatalog(context)
+    fun createRoom(context: Context, name: String): RoomProfile = synchronized(ioLock) {
+        var cat = loadCatalog(context)
         if (cat.rooms.any { it.id == cat.activeId } && readMap(context) != null) {
             syncActiveSlot(context)
+            cat = loadCatalog(context)
         }
         val id = cat.nextId(name)
         val profile = RoomProfile(id = id, name = RoomCatalog.cleanName(name), createdAtMs = System.currentTimeMillis())
@@ -301,7 +318,7 @@ object SpatialStore {
             roomMapFile(context, id).delete()
             roomLayoutFile(context, id).delete()
         }
-        return profile
+        profile
     }
 
     fun renameRoom(context: Context, id: String, newName: String): Boolean {

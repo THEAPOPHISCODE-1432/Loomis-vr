@@ -99,17 +99,28 @@ void main(){
   o = vec4(texture(uTex,vT).rgb*uFade, e.x*e.y);
 }"""
 
-    /** Raw live ARCore camera preview drawn head-locked using ARCore VIEW_NORMALIZED -> TEXTURE_NORMALIZED UV basis. */
+    /** Raw live ARCore camera preview: exact 3D pinhole projection via uLive/uLens when available, UV basis fallback before first pose. */
     const val RAW_CAM_F = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
 in vec2 vP; out vec4 o;
 uniform samplerExternalOES uTex; uniform float uFade;
+uniform int uHasLens; uniform mat4 uHead; uniform vec4 uTan; uniform mat4 uLive; uniform vec4 uLens;
 uniform vec2 uUvOrigin; uniform vec2 uUvX; uniform vec2 uUvY;
 void main(){
-  vec2 vn = vec2(vP.x * 0.5 + 0.5, 0.5 - vP.y * 0.5);
-  vec2 uv = clamp(uUvOrigin + uUvX * vn.x + uUvY * vn.y, 0.0, 1.0);
-  o = vec4(texture(uTex, uv).rgb * uFade, 1.0);
+  if(uHasLens==1){
+    vec2 t = mix(uTan.xy, uTan.zw, vP * 0.5 + 0.5);
+    vec3 d = normalize(mat3(uHead) * vec3(t, -1.0));
+    vec3 v = transpose(mat3(uLive)) * d;
+    if(v.z > -0.05){ o = vec4(0.0, 0.0, 0.0, 1.0); return; }
+    vec2 p = vec2(uLens.z + uLens.x * v.x / -v.z, uLens.w - uLens.y * v.y / -v.z);
+    vec2 e = smoothstep(vec2(0.0), vec2(0.03), p) * smoothstep(vec2(0.0), vec2(0.03), 1.0 - p);
+    o = vec4(texture(uTex, clamp(p, 0.0, 1.0)).rgb * e.x * e.y * uFade, 1.0);
+  } else {
+    vec2 vn = vec2(vP.x * 0.5 + 0.5, 0.5 - vP.y * 0.5);
+    vec2 uv = clamp(uUvOrigin + uUvX * vn.x + uUvY * vn.y, 0.0, 1.0);
+    o = vec4(texture(uTex, uv).rgb * uFade, 1.0);
+  }
 }"""
 
     /** Small copy of the camera texture for hand tracking; rotated 180 degrees if needed. */
@@ -214,21 +225,22 @@ uniform int uMode; uniform vec2 uSize; uniform float uRadius, uAlpha, uHover, uP
 uniform vec4 uColor; uniform vec2 uHit; uniform mat4 uTexM;
 uniform vec4 uBorderColor; uniform float uBorderWidth;
 uniform ${if (external) "samplerExternalOES" else "sampler2D"} uTex;
-uniform sampler2D uEnv; uniform mat4 uHeadInv; uniform int uCamera; uniform vec2 uCamTan;
+uniform sampler2D uEnv; uniform mat4 uHeadInv; uniform int uCamera; uniform vec2 uCamTan; uniform float uEnvYaw;
 uniform vec3 uLightTint; uniform float uLightAmp; uniform float uShadowScale;
 uniform int uDepthOn; uniform sampler2D uDepthTex; uniform vec4 uViewRect;
-uniform vec2 uDepthOrigin; uniform vec2 uDepthX; uniform vec2 uDepthY;
+uniform mat4 uCamRot; uniform vec4 uCamLens;
 uniform vec3 uCamFwd; uniform float uDepthMargin;
 $EQUIRECT
 float depthOcc(){
-  if(uDepthOn==0) return 1.0;
-  vec2 vn = vec2((gl_FragCoord.x - uViewRect.x)/max(uViewRect.z, 1.0), 1.0 - (gl_FragCoord.y - uViewRect.y)/max(uViewRect.w, 1.0));
-  vec2 duv = clamp(uDepthOrigin + uDepthX*vn.x + uDepthY*vn.y, 0.0, 1.0);
+  if(uDepthOn==0 || uCamLens.x<=0.01) return 1.0;
+  vec3 v = transpose(mat3(uCamRot)) * vW;
+  if(v.z >= -0.15) return 1.0;
+  float virtZ = -v.z;
+  vec2 duv = vec2(uCamLens.z + uCamLens.x * v.x / virtZ, uCamLens.w - uCamLens.y * v.y / virtZ);
+  if(duv.x < 0.0 || duv.x > 1.0 || duv.y < 0.0 || duv.y > 1.0) return 1.0;
   vec2 rg = texture(uDepthTex, duv).rg;
   float dMm = floor(rg.r * 255.0 + 0.5) + floor(rg.g * 255.0 + 0.5) * 256.0;
   if(dMm <= 80.0 || dMm >= 6000.0) return 1.0;
-  float virtZ = dot(vW, uCamFwd);
-  if(virtZ <= 0.15) return 1.0;
   return 1.0 - smoothstep(uDepthMargin, uDepthMargin + 0.14, virtZ - dMm * 0.001);
 }
 float box(vec2 p, vec2 b, float r){ vec2 q=abs(p)-b+r; return length(max(q,0.0))+min(max(q.x,q.y),0.0)-r; }
@@ -241,6 +253,13 @@ vec3 backdrop(vec3 w){
     vec3 v = mat3(uHeadInv)*d;
     vec2 uv = clamp(v.xy/max(-v.z,0.01)/uCamTan*0.5+0.5, 0.0, 1.0);
     return textureLod(uEnv, vec2(uv.x,1.0-uv.y), 5.5).rgb;
+  }
+  if(uCamera==3){
+    return vec3(0.11, 0.12, 0.14);
+  }
+  if(abs(uEnvYaw)>0.001){
+    float cs = cos(uEnvYaw), sn = sin(uEnvYaw);
+    d = vec3(d.x*cs - d.z*sn, d.y, d.x*sn + d.z*cs);
   }
   // Panorama environments and the scanned room surround (alpha = how much of the room is known).
   vec4 e = textureLod(uEnv, equirect(d), 6.0); return e.rgb/max(e.a,0.05);

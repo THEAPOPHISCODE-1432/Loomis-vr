@@ -12,10 +12,16 @@ class SnapdragonMonitor(private val context: Context) {
     private val am = context.getSystemService(ActivityManager::class.java)
     private val cm = context.getSystemService(ConnectivityManager::class.java)
 
-    fun snapshot(thermalLevel: ThermalGuard.Level): HardwareProfile {
+    @Volatile private var cachedProbe: LocalLlamaBridge.BackendProbe? = null
+
+    /** Call off the main/GL thread to populate native Vulkan/OpenCL/QNN probe without stalling rendering. */
+    fun warmProbe(): LocalLlamaBridge.BackendProbe =
+        LocalLlamaBridge.probeBackend().also { cachedProbe = it }
+
+    fun snapshot(thermalLevel: ThermalGuard.Level, allowProbe: Boolean = false): HardwareProfile {
         val mem = ActivityManager.MemoryInfo()
         am.getMemoryInfo(mem)
-        val probe = LocalLlamaBridge.probeBackend()
+        val probe = cachedProbe ?: if (allowProbe) warmProbe() else LocalLlamaBridge.BackendProbe()
         val soc = buildString {
             append(Build.SOC_MODEL)
             if (Build.HARDWARE.isNotBlank() && !Build.SOC_MODEL.contains(Build.HARDWARE, true)) {

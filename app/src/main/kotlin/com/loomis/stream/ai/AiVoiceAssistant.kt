@@ -28,9 +28,10 @@ class AiVoiceAssistant(
     private val main = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
-    private var ttsReady = false
-    private var listening = false
-    private var usingOnDevice = false
+    @Volatile private var ttsReady = false
+    @Volatile private var listening = false
+    @Volatile private var usingOnDevice = false
+    private val appCtx = context.applicationContext
 
     init {
         main.post {
@@ -58,16 +59,16 @@ class AiVoiceAssistant(
         val forceOffline = preferOffline || !allowCloudVoice
         main.post {
             stopRecognizerInternal()
-            val canOnDevice = Build.VERSION.SDK_INT >= 33 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+            val canOnDevice = Build.VERSION.SDK_INT >= 33 && SpeechRecognizer.isOnDeviceRecognitionAvailable(appCtx)
             val created = if (forceOffline && canOnDevice) {
                 usingOnDevice = true
-                runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(context) }.getOrNull()
+                runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(appCtx) }.getOrNull()
             } else if (forceOffline && !canOnDevice) {
                 onState(false, "On-device speech pack unavailable; enable cloud voice consent to use online STT")
                 return@post
-            } else if (SpeechRecognizer.isRecognitionAvailable(context)) {
+            } else if (SpeechRecognizer.isRecognitionAvailable(appCtx)) {
                 usingOnDevice = false
-                runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+                runCatching { SpeechRecognizer.createSpeechRecognizer(appCtx) }.getOrNull()
             } else {
                 null
             }
@@ -138,7 +139,8 @@ class AiVoiceAssistant(
         override fun onEndOfSpeech() = onState(false, "Processing…")
 
         override fun onError(error: Int) {
-            listening = false
+            stopRecognizerInternal()
+            usingOnDevice = false
             val msg = when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that"
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard"

@@ -49,6 +49,9 @@ class HybridAiEngine(
     )
 
     private val busyFlag = AtomicBoolean(false)
+    @Volatile private var runGen = 0L
+    @Volatile private var cancelledGen = -1L
+    @Volatile private var lastTokenEmitAt = 0L
     @Volatile private var lastUsedAtMs = System.currentTimeMillis()
     @Volatile var busy: Boolean = false
         private set
@@ -56,7 +59,7 @@ class HybridAiEngine(
         private set
     @Volatile var lastPrompt: String = ""
         private set
-    @Volatile var lastReply: String = "Ready. Load a Qwen3 1.7B GGUF model or add an OpenAI/Gemini key in Start screen → Hybrid AI."
+    @Volatile var lastReply: String = "Ready. Load a Qwen3 GGUF model or add an OpenAI/Gemini key in Start screen → AI."
         private set
     @Volatile var lastBackend: String = AiBackend.NONE.label
         private set
@@ -73,6 +76,7 @@ class HybridAiEngine(
         // Automatically unpack a preloaded bundled GGUF model (e.g., Qwen3 0.6B Q4_K_M) in the background
         // if no local model has been installed yet. Never blocks the UI or GL rendering thread.
         worker.execute {
+            monitor.warmProbe()
             val unpacked = LocalModelManager.ensureBundledModel(context, prefs) { p ->
                 modelPrepStatus = p.error ?: p.message
                 lastStatus = modelPrepStatus
@@ -116,6 +120,7 @@ class HybridAiEngine(
     fun stopVoice() = voice.stopListening()
 
     fun cancel() {
+        cancelledGen = runGen
         LocalLlamaBridge.cancel()
         cloud.cancel()
         voice.stopSpeaking()
@@ -125,27 +130,32 @@ class HybridAiEngine(
     }
 
     fun loadLocalModelAsync() {
-        var path = prefs.aiLocalModelPath
+        if (!busyFlag.compareAndSet(false, true)) return
+        busy = true
+        val path = prefs.aiLocalModelPath
         if (path.isEmpty() || !java.io.File(path).isFile) {
             lastStatus = "Checking preloaded local AI model…"
             onStateChanged()
             worker.execute {
-                val unpacked = LocalModelManager.ensureBundledModel(context, prefs) { p ->
-                    modelPrepStatus = p.error ?: p.message
-                    lastStatus = modelPrepStatus
-                    onStateChanged()
-                }
-                if (unpacked != null) {
-                    loadResolvedPath(unpacked.absolutePath)
-                } else {
-                    lastStatus = "Download Qwen3 0.6B/1.7B or pick a .gguf file on Start screen → AI"
+                try {
+                    val unpacked = LocalModelManager.ensureBundledModel(context, prefs) { p ->
+                        modelPrepStatus = p.error ?: p.message
+                        lastStatus = modelPrepStatus
+                        onStateChanged()
+                    }
+                    if (unpacked != null) {
+                        loadResolvedPath(unpacked.absolutePath, alreadyLocked = true)
+                    } else {
+                        lastStatus = "Download Qwen3 0.6B/1.7B or pick a .gguf file on Start screen → AI"
+                    }
+                } finally {
+                    busy = false
+                    busyFlag.set(false)
                     onStateChanged()
                 }
             }
             return
         }
-        if (!busyFlag.compareAndSet(false, true)) return
-        busy = true
         lastStatus = "Loading local Qwen3 model…"
         onStateChanged()
         worker.execute {
@@ -163,8 +173,9 @@ class HybridAiEngine(
         if (!alreadyLocked && !busyFlag.compareAndSet(false, true)) return
         if (!alreadyLocked) busy = true
         try {
-            val hw = monitor.snapshot(thermalLevel())
-            val plan = SnapdragonOptimizer.plan(hw, prefs.aiCtxSize, prefs.aiTargetThreads, prefs.aiUseGpuOffload)
+            val hw = monitor.snapshot(thermalLevel(), allowProbe = true)
+            val modelBytes = runCatching { java.io.File(path).length() }.getOrDefault(0L)
+            val plan = SnapdragonOptimizer.plan(hw, prefs.aiCtxSize, prefs.aiTargetThreads, prefs.aiUseGpuOffload, modelBytes)
             lastBackendSummary = plan.backendSummary
             if (!plan.allowed) {
                 lastStatus = plan.denyReason ?: "Cannot load model right now"
@@ -194,6 +205,7 @@ class HybridAiEngine(
         LocalLlamaBridge.cancel()
         worker.execute {
             LocalLlamaBridge.unloadModel()
+            lastBackend = AiBackend.NONE.label
             lastModelInfo = ""
             lastStatus = "Local model unloaded (RAM freed)"
             onStateChanged()
@@ -203,11 +215,18 @@ class HybridAiEngine(
     /** Called periodically on heat changes or session ticks to reclaim RAM/thermals on 8 GB Snapdragon phones. */
     fun checkResourceGuard() {
         if (!LocalLlamaBridge.isLoaded() || busy) return
-        val hw = monitor.snapshot(thermalLevel())
-        val idleSec = (System.currentTimeMillis() - lastUsedAtMs) / 1000L
-        if (SnapdragonOptimizer.shouldUnload(hw, idleSec, prefs.aiAutoUnload)) {
-            Log.i(TAG, "Dynamic unload triggered (avail=${hw.availRamMb}MB thermal=${hw.thermal} idle=${idleSec}s)")
-            unloadLocalModel()
+        worker.execute {
+            if (!LocalLlamaBridge.isLoaded() || busy) return@execute
+            val hw = monitor.snapshot(thermalLevel())
+            val idleSec = (System.currentTimeMillis() - lastUsedAtMs) / 1000L
+            if (SnapdragonOptimizer.shouldUnload(hw, idleSec, prefs.aiAutoUnload)) {
+                Log.i(TAG, "Dynamic unload triggered (avail=${hw.availRamMb}MB thermal=${hw.thermal} idle=${idleSec}s)")
+                LocalLlamaBridge.unloadModel()
+                lastBackend = AiBackend.NONE.label
+                lastModelInfo = ""
+                lastStatus = "Local model unloaded (RAM/thermal guard)"
+                onStateChanged()
+            }
         }
     }
 
@@ -215,15 +234,17 @@ class HybridAiEngine(
         val clean = prompt.trim()
         if (clean.isEmpty()) return
         lastPrompt = clean
-        // Fast local path: execute deterministic VR control commands immediately (works completely offline even without a GGUF loaded!).
+        // Fast local path: execute deterministic VR control commands off the main thread so voice callbacks never block UI.
         val directCmd = AiCommandParser.parse(clean)
         if (directCmd != null && directCmd !is VrCommand.ScanTextOcr && directCmd !is VrCommand.DescribeScene && directCmd !is VrCommand.Translate) {
-            val result = onExecuteCommand(directCmd)
-            lastBackend = "VR Command (Local)"
-            lastReply = result
-            lastStatus = "Executed locally"
-            if (prefs.aiVoiceTts) voice.speak(result)
-            onStateChanged()
+            worker.execute {
+                val result = onExecuteCommand(directCmd)
+                lastBackend = "VR Command (Local)"
+                lastReply = result
+                lastStatus = "Executed locally"
+                if (prefs.aiVoiceTts) voice.speak(result)
+                onStateChanged()
+            }
             return
         }
         when (directCmd) {
@@ -239,11 +260,19 @@ class HybridAiEngine(
     }
 
     fun scanOcr() {
+        if (!busyFlag.compareAndSet(false, true)) {
+            lastStatus = "AI is busy — tap Stop to cancel"
+            onStateChanged()
+            return
+        }
+        busy = true
         lastPrompt = "Scan text in view (OCR)"
         lastStatus = "Capturing frame (on-device ML Kit)…"
         onStateChanged()
         requestCameraFrame { bmp ->
             if (bmp == null) {
+                busy = false
+                busyFlag.set(false)
                 lastStatus = "Camera frame unavailable (enable camera or wait for passthrough)"
                 onStateChanged()
                 return@requestCameraFrame
@@ -251,12 +280,14 @@ class HybridAiEngine(
             worker.execute {
                 try {
                     val text = vision.scanTextBlocking(bmp)
-                    bmp.recycle()
                     lastBackend = "ML Kit OCR (Offline)"
                     lastReply = if (text.isEmpty()) "No readable text found in view." else text
                     lastStatus = "Scanned locally — nothing uploaded"
                     if (prefs.aiVoiceTts) voice.speak(lastReply.take(220))
                 } finally {
+                    runCatching { bmp.recycle() }
+                    busy = false
+                    busyFlag.set(false)
                     onStateChanged()
                 }
             }
@@ -264,11 +295,19 @@ class HybridAiEngine(
     }
 
     fun describeScene() {
+        if (!busyFlag.compareAndSet(false, true)) {
+            lastStatus = "AI is busy — tap Stop to cancel"
+            onStateChanged()
+            return
+        }
+        busy = true
         lastPrompt = "Describe what I see"
         lastStatus = "Capturing frame…"
         onStateChanged()
         requestCameraFrame { bmp ->
             if (bmp == null) {
+                busy = false
+                busyFlag.set(false)
                 lastStatus = "Camera frame unavailable (enable camera or wait for passthrough)"
                 onStateChanged()
                 return@requestCameraFrame
@@ -280,7 +319,6 @@ class HybridAiEngine(
                     val decision = AiRouter.decide(routeInput(AiTask.VISION, hw, hasImage = true))
                     if (decision.allowCloudUpload && (decision.backend == AiBackend.OPENAI || decision.backend == AiBackend.GEMINI)) {
                         val b64 = vision.encodeJpegBase64(bmp)
-                        bmp.recycle()
                         val cloudReply = callCloud(
                             decision.backend,
                             "Describe the scene clearly in 2 short sentences for a VR headset user. Mention key objects and any readable text.",
@@ -299,7 +337,6 @@ class HybridAiEngine(
                         lastStatus = "Cloud vision failed (${cloudReply.error ?: "offline"}); showing on-device result"
                         if (prefs.aiVoiceTts) voice.speak(lastReply)
                     } else {
-                        bmp.recycle()
                         lastBackend = "ML Kit Vision (Offline)"
                         lastReply = offline.summary
                         lastStatus = if (!prefs.aiCloudVisionConsent || prefs.aiPrivateMode) {
@@ -308,6 +345,9 @@ class HybridAiEngine(
                         if (prefs.aiVoiceTts) voice.speak(lastReply)
                     }
                 } finally {
+                    runCatching { bmp.recycle() }
+                    busy = false
+                    busyFlag.set(false)
                     onStateChanged()
                 }
             }
@@ -320,6 +360,7 @@ class HybridAiEngine(
             onStateChanged()
             return
         }
+        val myGen = ++runGen
         busy = true
         lastStatus = "Thinking…"
         onStateChanged()
@@ -347,7 +388,11 @@ class HybridAiEngine(
                                 sb.append(piece)
                                 lastReply = sb.toString()
                                 lastBackend = AiBackend.LOCAL_QWEN.label
-                                onStateChanged()
+                                val t = System.currentTimeMillis()
+                                if (t - lastTokenEmitAt >= 120L) {
+                                    lastTokenEmitAt = t
+                                    onStateChanged()
+                                }
                             },
                         )
                         val elapsed = System.currentTimeMillis() - started
@@ -358,8 +403,9 @@ class HybridAiEngine(
                     AiBackend.NONE -> AiResponse("", AiBackend.NONE, 0L, error = decision.reason)
                 }
 
-                // Auto fallback to local Qwen3 if cloud failed and local is permitted & ready.
-                val finalResp = if (!rawResponse.ok && decision.backend != AiBackend.LOCAL_QWEN && LocalLlamaBridge.isLoaded() && !hw.lowMemory && hw.thermal < ThermalGuard.Level.CRITICAL) {
+                // Skip local fallback if the user cancelled this request!
+                val wasCancelled = cancelledGen == myGen
+                val finalResp = if (!wasCancelled && !rawResponse.ok && decision.backend != AiBackend.LOCAL_QWEN && LocalLlamaBridge.isLoaded() && !hw.lowMemory && hw.thermal < ThermalGuard.Level.HOT) {
                     val out = LocalLlamaBridge.generate(AiCommandParser.VR_SYSTEM_PROMPT, prompt, 200)
                     val elapsed = System.currentTimeMillis() - started
                     if (!out.startsWith("ERROR:")) {
@@ -434,8 +480,10 @@ class HybridAiEngine(
     fun close() {
         cancel()
         voice.close()
-        vision.close()
-        worker.execute { LocalLlamaBridge.unloadModel() }
+        worker.execute {
+            vision.close()
+            LocalLlamaBridge.unloadModel()
+        }
         worker.shutdown()
     }
 
