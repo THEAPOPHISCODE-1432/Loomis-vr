@@ -323,7 +323,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             }
             roomOpened = false
         }
-        val passthrough = prefs.environment == Environment.CAMERA
+        val passthrough = prefs.environment == Environment.CAMERA || prefs.envImmersionPct < 100
         if (!allowed && (passthrough || prefs.hands) && level < ThermalGuard.Level.HOT)
             post { it.toast("No camera permission. You can grant it on the start screen") }
         // No room view (permission missing or phone too warm): fall back to a still panorama, the lightest environment.
@@ -940,7 +940,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         glViewport(0, 0, width, height)
         val t = tan(MONO_FOV / 2 * PI / 180).toFloat()
         val a = t * width / height
-        drawEye(s, -a, -t, a, t, 0f)
+        drawEye(s, -a, -t, a, t, 0f, viewX = 0, viewY = 0, viewW = width, viewH = height)
     }
 
     private fun drawStereo(s: Scene) {
@@ -950,9 +950,10 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         target.bind()
         val w = target.width / 2
         for (eye in 0..1) {
-            glViewport(eye * w, 0, w, target.height)
-            if (eye == 0) drawEye(s, -lens.outer, -lens.vertical, lens.inner, lens.vertical, -half)
-            else drawEye(s, -lens.inner, -lens.vertical, lens.outer, lens.vertical, half)
+            val vx = eye * w
+            glViewport(vx, 0, w, target.height)
+            if (eye == 0) drawEye(s, -lens.outer, -lens.vertical, lens.inner, lens.vertical, -half, viewX = vx, viewY = 0, viewW = w, viewH = target.height)
+            else drawEye(s, -lens.inner, -lens.vertical, lens.outer, lens.vertical, half, viewX = vx, viewY = 0, viewW = w, viewH = target.height)
         }
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
         glViewport(0, 0, width, height)
@@ -974,7 +975,19 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         glDisableVertexAttribArray(1)
     }
 
-    private fun drawEye(s: Scene, l: Float, b: Float, r: Float, t: Float, eyeX: Float, head: FloatArray = headM) {
+    private fun drawEye(
+        s: Scene,
+        l: Float,
+        b: Float,
+        r: Float,
+        t: Float,
+        eyeX: Float,
+        head: FloatArray = headM,
+        viewX: Int = 0,
+        viewY: Int = 0,
+        viewW: Int = width,
+        viewH: Int = height,
+    ) {
         tans[0] = l; tans[1] = b; tans[2] = r; tans[3] = t
         Matrix.frustumM(proj, 0, l * NEAR, r * NEAR, b * NEAR, t * NEAR, NEAR, 50f)
         // View = the eye shifted sideways, then head^T moved to the room position. The eye offset is one
@@ -984,7 +997,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         Matrix.translateM(view4, 0, -room.position[0], -room.position[1], -room.position[2])
         view4[12] -= eyeX
         Matrix.multiplyMM(viewProj, 0, proj, 0, view4, 0)
-        s.draw(head, viewProj, tans)
+        s.draw(head, viewProj, tans, viewX, viewY, viewW, viewH)
     }
 
     // ---------------------------------------------------------------- demo video

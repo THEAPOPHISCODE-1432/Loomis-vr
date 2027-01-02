@@ -32,6 +32,9 @@ import com.loomis.stream.input.HandSide
 import com.loomis.stream.input.OneEuroFilter2D
 import com.loomis.stream.input.StickRole
 import com.loomis.stream.input.VrInputAction
+import com.loomis.stream.spatial.DepthOcclusionMath
+import com.loomis.stream.spatial.LightAdapter
+import com.loomis.stream.spatial.SafetyBreakthrough
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -352,6 +355,19 @@ class Scene(
     private var dwellElement: Element? = null
     private val dwellRay = FloatArray(3)
     private var dwellSpent = false
+    // Vision Pro–style real-world optics, safety breakthrough, ambient light adaptation, and live snap preview.
+    private val safetyBreakthrough = SafetyBreakthrough()
+    private val lightAdapter = LightAdapter()
+    private val snapPreviewPos = FloatArray(3)
+    private val snapPreviewNorm = FloatArray(3)
+    private var snapPreviewValid = false
+    private var snapPreviewVert = false
+    private val snapPreviewM = FloatArray(16)
+    private var lastWallCheckAt = 0L
+    private var cachedWallDist = Float.POSITIVE_INFINITY
+    private var depthFrameReady = false
+    private var curDepthOn = -1
+    private val camFwd = FloatArray(3)
 
     private val tmp = FloatArray(3)
     private val model = FloatArray(16)
@@ -367,6 +383,8 @@ class Scene(
         loadInteractionProfiles()
         syncGesturePrefs()
         environment.select(prefs.environment)
+        environment.immersion = prefs.envImmersionPct / 100f
+        environment.roomDim = prefs.roomDimPct / 100f
         PcStreamProtocol.parseAddress(prefs.pcAddress)?.let { (h, p) -> pcHost = h; pcPort = p }
         buildTabs()
         buildHome()
@@ -1169,6 +1187,32 @@ class Scene(
             Environment.VIDEO_NAMES.mapIndexed { i, name -> (Environment.VIDEO_BASE + i) to name } +
             (if (hasCustom) listOf(customKind to prefs.customEnvName.take(16)) else emptyList()) +
             (Environment.CAMERA to "Real world")
+        // Digital Crown immersion blend & passthrough spotlight dimmer strip above the environment cards.
+        val barY = 0.255f
+        val barW = 1.34f
+        home.add(Element(0f, barY, barW, 0.145f, Shaders.GLASS).apply { radius = 0.045f; color = floatArrayOf(0f, 0f, 0f, 0.16f) })
+        fun envDial(cx: Float, title: String, value: String, change: (Int) -> Unit) {
+            label(home, title, cx - 0.20f, barY, 0.032f, 500, 12f, align = -1f).z = 0.005f
+            home.add(Element(cx + 0.05f, barY, 0.078f, 0.078f, Shaders.SOLID).apply {
+                radius = 0.039f; color = floatArrayOf(1f, 1f, 1f, 0.14f); hitPad = 0.01f
+                onClick = { change(-1); host.settingsChanged(); buildHome() }
+            })
+            home.add(Element(cx + 0.05f, barY, 0.038f, 0.038f, Shaders.IMAGE).apply { tex = text.glyph(Glyph.MINUS).id; z = 0.008f })
+            label(home, value, cx + 0.15f, barY, 0.032f, 600, 8f).z = 0.005f
+            home.add(Element(cx + 0.25f, barY, 0.078f, 0.078f, Shaders.SOLID).apply {
+                radius = 0.039f; color = floatArrayOf(1f, 1f, 1f, 0.14f); hitPad = 0.01f
+                onClick = { change(1); host.settingsChanged(); buildHome() }
+            })
+            home.add(Element(cx + 0.25f, barY, 0.038f, 0.038f, Shaders.IMAGE).apply { tex = text.glyph(Glyph.PLUS).id; z = 0.008f })
+        }
+        envDial(-0.33f, "Immersion", "${prefs.envImmersionPct}%") { d ->
+            prefs.envImmersionPct = (prefs.envImmersionPct + d * 10).coerceIn(0, 100)
+            environment.immersion = prefs.envImmersionPct / 100f
+        }
+        envDial(0.32f, "Room dim", "${prefs.roomDimPct}%") { d ->
+            prefs.roomDimPct = (prefs.roomDimPct + d * 10).coerceIn(0, 85)
+            environment.roomDim = prefs.roomDimPct / 100f
+        }
         val rows = (entries.size + 2) / 3
         val top = -0.33f + (rows - 1) * 0.285f / 2f
         entries.forEachIndexed { i, (kind, name) ->
@@ -1505,25 +1549,40 @@ class Scene(
                 stepper("Visualizer", curMode.label) {
                     prefs.roomVisualizer = (prefs.roomVisualizer + it + modes.size) % modes.size
                 }
+                stepper("Immersion", "${prefs.envImmersionPct}%") {
+                    prefs.envImmersionPct = (prefs.envImmersionPct + it * 10).coerceIn(0, 100)
+                    environment.immersion = prefs.envImmersionPct / 100f
+                }
+                stepper("Room dim", "${prefs.roomDimPct}%") {
+                    prefs.roomDimPct = (prefs.roomDimPct + it * 10).coerceIn(0, 85)
+                    environment.roomDim = prefs.roomDimPct / 100f
+                }
+                val depthSuffix = when {
+                    !room.active -> " (AR off)"
+                    !room.depthSupported -> " (unsupported)"
+                    room.depthReady -> " (live)"
+                    else -> ""
+                }
+                toggle("Depth occlusion$depthSuffix", prefs.realWorldOcclusion) {
+                    prefs.realWorldOcclusion = it
+                    room.setDepthEnabled(it && thermal.level <= ThermalGuard.Level.WARM)
+                }
+                toggle("Light matching${if (room.active && room.lightValid) " (live)" else ""}", prefs.realWorldLightMatch) {
+                    prefs.realWorldLightMatch = it
+                }
+                toggle("Safety breakthrough", prefs.safetyBreakthrough) { prefs.safetyBreakthrough = it }
+                toggle("Surface snap preview", prefs.surfaceSnapPreview) { prefs.surfaceSnapPreview = it }
                 val cat = host.listRooms()
                 val activeName = cat.active()?.name ?: RoomCatalog.DEFAULT_NAME
                 val yInfo = rowY()
-                label(home, "Active room: $activeName (${cat.rooms.size} saved)", 0f, yInfo, 0.039f, 600, 34f).z = 0.005f
-                val listed = cat.rooms.take(4)
-                if (listed.isNotEmpty()) {
-                    listed.forEach { rp ->
-                        val active = rp.id == cat.activeId
-                        actionRow(listOf(
-                            "${if (active) "● " else ""}${rp.name} (${rp.wallCount}p)" to { switchToRoom(rp) },
-                        ))
-                    }
-                } else {
-                    val yNone = rowY()
-                    label(home, "Scan a room first to save named spaces", 0f, yNone, 0.035f, 500, 34f, alpha = 0.78f).z = 0.005f
-                }
+                label(home, "Space: $activeName (${cat.rooms.size} saved)", 0f, yInfo, 0.036f, 600, 38f).z = 0.005f
                 val find = room.active && room.hasSavedMap && !room.worldLocked
                 actionRow(buildList {
                     if (room.active) add((if (find) "Find room" else "Rescan room") to { if (find) startLocate() else host.rescan() })
+                    if (cat.rooms.size > 1) add("Next space" to {
+                        val idx = cat.rooms.indexOfFirst { it.id == cat.activeId }.coerceAtLeast(0)
+                        switchToRoom(cat.rooms[(idx + 1) % cat.rooms.size])
+                    })
                     add("+ New room" to { createAndScanRoom() })
                 })
             }
@@ -2027,7 +2086,6 @@ class Scene(
         if (app != null) button(p, Glyph.ROTATE, -0.205f, y, 0.115f, glass = true) { if (app.flip(true)) buildWindow(app) }
         else button(p, Glyph.ROTATE, -0.205f, y, 0.115f, glass = true) { (win as PcWindow).reconnect() }
         button(p, Glyph.MINUS, 0.205f, y, 0.115f, glass = true) { resize(win, -0.12f) }
-        button(p, Glyph.MINUS, 0.205f, y, 0.115f, glass = true) { resize(win, -0.12f) }
         button(p, Glyph.PLUS, 0.34f, y, 0.115f, glass = true) { resize(win, 0.12f) }
         button(p, Glyph.TUNE, 0.745f, y, 0.115f, selected = customizeWin === win, glass = customizeWin !== win) {
             customizeWin = if (customizeWin === win) null else win
@@ -2035,7 +2093,7 @@ class Scene(
         }
         if (customizeWin === win) {
             val ty = y - 0.155f
-            val bw = if (app != null) 1.38f else 1.24f
+            val bw = if (app != null) 1.62f else 1.50f
             p.add(Element(0f, ty, bw, 0.125f, Shaders.GLASS).apply { radius = 0.0625f; color = floatArrayOf(0f, 0f, 0f, 0.15f); z = 0.002f })
             fun miniPill(cx: Float, pw: Float, caption: String, active: Boolean = false, action: () -> Unit) {
                 p.add(Element(cx, ty, pw, 0.082f, Shaders.SOLID).apply {
@@ -2046,12 +2104,12 @@ class Scene(
                 })
                 label(p, caption, cx, ty, 0.032f, 600, 14f).z = 0.008f
             }
-            miniPill(-0.49f, 0.24f, "Op ${Math.round(win.opacity * 100)}%") {
+            miniPill(-0.60f, 0.22f, "Op ${Math.round(win.opacity * 100)}%") {
                 val next = win.opacity - 0.15f
                 win.opacity = if (next < AppWindowProfile.MIN_OPACITY - 0.01f) 1f else next.coerceAtLeast(AppWindowProfile.MIN_OPACITY)
                 buildWindow(win)
             }
-            miniPill(-0.22f, 0.24f, "Curve ${Math.round(win.curve * 100)}%") {
+            miniPill(-0.34f, 0.24f, "Curve ${Math.round(win.curve * 100)}%") {
                 win.curve = when {
                     win.curve < 0.15f -> 0.35f
                     win.curve < 0.50f -> 0.70f
@@ -2060,24 +2118,31 @@ class Scene(
                 }
                 buildWindow(win)
             }
+            miniPill(-0.08f, 0.22f, if (win.pinned) "Pinned" else "Lock spot", win.pinned) {
+                win.pinned = !win.pinned
+                if (win.pinned) reanchor(win)
+                markLayout()
+                toast(if (win.pinned) "Window locked in room" else "Window unlocked")
+                buildWindow(win)
+            }
             if (app != null) {
-                miniPill(0.06f, 0.24f, "DPI ${app.dpi}") {
+                miniPill(0.18f, 0.24f, "DPI ${app.dpi}") {
                     val steps = intArrayOf(180, 220, 270, 320, 380)
                     val next = steps.firstOrNull { it > app.dpi } ?: steps.first()
                     app.applyDpi(next)
                     buildWindow(win)
                 }
-                miniPill(0.38f, 0.30f, "Save default") {
+                miniPill(0.50f, 0.30f, "Save default") {
                     appProfiles[app.app.component] = AppWindowProfile(app.app.component, app.size, app.dpi, app.opacity, app.curve).clamped()
                     saveProfiles()
                     toast("Saved window profile for ${app.app.label}")
                 }
             } else if (win is PcWindow) {
-                miniPill(0.08f, 0.28f, if (win.rightClickMode) "Click: Right" else "Click: Left", win.rightClickMode) {
+                miniPill(0.20f, 0.26f, if (win.rightClickMode) "Click: Right" else "Click: Left", win.rightClickMode) {
                     win.rightClickMode = !win.rightClickMode
                     buildWindow(win)
                 }
-                miniPill(0.38f, 0.26f, "Next mon") {
+                miniPill(0.50f, 0.26f, "Next mon") {
                     win.switchMonitor(PcStreamProtocol.MONITOR_NEXT)
                     toast("Switching monitor")
                 }
@@ -2679,6 +2744,7 @@ class Scene(
         } else {
             planesWanted = want
         }
+        room.setDepthEnabled(prefs.realWorldOcclusion && thermal.level <= ThermalGuard.Level.WARM)
     }
 
     private val scanDoneMessage get() = if (room.walls.isEmpty()) "No surfaces found. You can rescan from Settings" else "Room saved. Grab a window by its bar to push it away"
@@ -3429,6 +3495,28 @@ class Scene(
     fun update(dt: Float) {
         val now = SystemClock.uptimeMillis()
         val ease = 1f - exp(-dt * 9f)
+        // Update Vision Pro–style real-world immersion, obstacle safety breakthrough, and ambient light adaptation.
+        environment.immersion = prefs.envImmersionPct / 100f
+        environment.roomDim = prefs.roomDimPct / 100f
+        if (room.active && prefs.safetyBreakthrough) {
+            if (now - lastWallCheckAt > 100L) {
+                lastWallCheckAt = now
+                cachedWallDist = room.nearestWallDistance(eye)
+            }
+            environment.safetyBreakthrough = safetyBreakthrough.update(room.headSpeedMps, cachedWallDist, true, dt)
+        } else {
+            cachedWallDist = Float.POSITIVE_INFINITY
+            environment.safetyBreakthrough = safetyBreakthrough.update(0f, Float.POSITIVE_INFINITY, false, dt)
+        }
+        lightAdapter.update(
+            enabled = prefs.realWorldLightMatch,
+            valid = room.active && room.lightValid,
+            pixelIntensity = room.lightIntensity,
+            corrR = room.lightColorR,
+            corrG = room.lightColorG,
+            corrB = room.lightColorB,
+            dt = dt,
+        )
         environment.update(dt)
         refreshStatus()
         if (toast.visible && now > toastUntil) toast.visible = false
@@ -3455,6 +3543,21 @@ class Scene(
         roomWasActive = room.active
         if (home.visible && room.active && (!wasHome || roomReady)) placeHomeUi(deg(atan2(headNow[8], headNow[10])), true)
         val grabbing = isDown && pressed?.element?.grab == true
+        snapPreviewValid = false
+        if (grabbing && pressed?.panel !== kb.panel && room.active && prefs.surfaceSnapPreview) {
+            val sh = room.hit(eye, ray)
+            if (sh != null && grabDistance > sh.distance - SNAP_REACH) {
+                val n = sh.normal
+                if (sh.vertical || n[1] > 0.7f) {
+                    snapPreviewPos[0] = eye[0] + ray[0] * sh.distance + n[0] * 0.012f
+                    snapPreviewPos[1] = eye[1] + ray[1] * sh.distance + n[1] * 0.012f
+                    snapPreviewPos[2] = eye[2] + ray[2] * sh.distance + n[2] * 0.012f
+                    snapPreviewNorm[0] = n[0]; snapPreviewNorm[1] = n[1]; snapPreviewNorm[2] = n[2]
+                    snapPreviewVert = sh.vertical
+                    snapPreviewValid = true
+                }
+            }
+        }
         val vizMode = RoomVisualizerMode.fromIndex(prefs.roomVisualizer)
         val targetWallAlpha = when {
             scanning -> 1f
@@ -3676,7 +3779,7 @@ class Scene(
         }
     }
 
-    fun draw(head: FloatArray, viewProj: FloatArray, tan: FloatArray) {
+    fun draw(head: FloatArray, viewProj: FloatArray, tan: FloatArray, viewX: Int = 0, viewY: Int = 0, viewW: Int = 1, viewH: Int = 1) {
         environment.draw(head, tan, viewProj, eye)
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
         // Glass panels (tab dock, status pill, cards, scan panel) show a blurred copy of the room, environment or
@@ -3685,6 +3788,13 @@ class Scene(
         // The keyboard platter (KEYGLASS) and its title bar (KEYBAR) use the same blurred backdrop lookup.
         Matrix.transposeM(headInv, 0, head, 0)
         Gl.bind(0, environment.texture)
+        depthFrameReady = prefs.realWorldOcclusion && room.active && room.depthReady && room.depthTexture != 0
+        if (depthFrameReady) {
+            Gl.bind(2, room.depthTexture)
+            camFwd[0] = -room.cameraRotation[8]
+            camFwd[1] = -room.cameraRotation[9]
+            camFwd[2] = -room.cameraRotation[10]
+        }
         for (program in drawPrograms) {
             program.use()
             glUniformMatrix4fv(program["uViewProj"], 1, false, viewProj, 0)
@@ -3692,21 +3802,104 @@ class Scene(
             glUniform3fv(program["uEye"], 1, eye, 0)
             glUniform1i(program["uTex"], 1)
             glUniform1i(program["uEnv"], 0)
+            glUniform1i(program["uDepthTex"], 2)
+            glUniform1i(program["uDepthOn"], 0)
+            glUniform4f(program["uViewRect"], viewX.toFloat(), viewY.toFloat(), viewW.toFloat(), viewH.toFloat())
+            glUniform2f(program["uDepthOrigin"], room.depthOriginX, room.depthOriginY)
+            glUniform2f(program["uDepthX"], room.depthXX, room.depthXY)
+            glUniform2f(program["uDepthY"], room.depthYX, room.depthYY)
+            glUniform3fv(program["uCamFwd"], 1, camFwd, 0)
+            glUniform1f(program["uDepthMargin"], DepthOcclusionMath.DEFAULT_MARGIN_M)
+            glUniform3f(program["uLightTint"], lightAdapter.tintR, lightAdapter.tintG, lightAdapter.tintB)
+            glUniform1f(program["uLightAmp"], lightAdapter.amp)
+            glUniform1f(program["uShadowScale"], lightAdapter.shadowScale)
             glUniform1i(program["uCamera"], if (environment.isCamera) 1 else 0)
             glUniform2f(program["uCamTan"], Environment.CAM_TAN_X, Environment.CAM_TAN_Y)
             glUniform1f(program["uFade"], environment.fade)
         }
         if (wallAlpha > 0.02f) drawWalls(viewProj)
+        drawContactShadows()
+        if (snapPreviewValid) drawSnapPreview()
         curProgram = 0
         curTex1 = -1
+        curDepthOn = -1
         // Farthest panel first, nearest last; index loops so drawing allocates nothing.
         val order = panels()
         for (i in order.size - 1 downTo 0) {
             val panel = order[i]
+            val allowDepth = depthFrameReady && (panel === kb.panel || isWindowPanel(panel))
             val els = panel.elements
-            for (k in 0 until els.size) drawElement(panel, els[k])
+            for (k in 0 until els.size) drawElement(panel, els[k], allowDepth)
         }
         drawPointer()
+    }
+
+    private fun isWindowPanel(panel: Panel): Boolean {
+        for (i in 0 until windows.size) if (windows[i].panel === panel) return true
+        for (i in 0 until closing.size) if (closing[i].panel === panel) return true
+        return false
+    }
+
+    /** Soft ground/table contact shadows under ANCHOR_TOP standing windows so they look physically weighted. */
+    private fun drawContactShadows() {
+        if (!room.active || homeVisible || scanning) return
+        var drew = false
+        for (i in 0 until windows.size) {
+            val w = windows[i]
+            if (w.closed || w.anchor != Window3D.ANCHOR_TOP || w.panel.alpha < 0.05f) continue
+            if (!drew) {
+                drew = true
+                quad.use()
+                glUniform1i(quad["uMode"], Shaders.SHADOW)
+                glUniform1i(quad["uDepthOn"], 0)
+                glUniform1f(quad["uCurve"], 0f)
+                glUniform1f(quad["uCurveW"], 1f)
+                glUniform1f(quad["uBorderWidth"], 0f)
+                glUniform1f(quad["uHover"], 0f)
+            }
+            val sc = w.panel.targetScale
+            val sw = (w.width * sc * 0.95f).coerceAtLeast(0.30f)
+            val sd = (sw * 0.28f).coerceIn(0.16f, 0.48f)
+            Matrix.setIdentityM(snapPreviewM, 0)
+            Matrix.translateM(snapPreviewM, 0, w.panel.pos[0], w.anchorY + 0.004f, w.panel.pos[2])
+            Matrix.rotateM(snapPreviewM, 0, w.panel.yaw, 0f, 1f, 0f)
+            Matrix.rotateM(snapPreviewM, 0, -90f, 1f, 0f, 0f)
+            glUniformMatrix4fv(quad["uModel"], 1, false, snapPreviewM, 0)
+            glUniform2f(quad["uSize"], sw, sd)
+            glUniform1f(quad["uPad"], sd * 0.45f)
+            glUniform1f(quad["uRadius"], sd * 0.5f)
+            glUniform1f(quad["uAlpha"], w.panel.alpha * 0.42f)
+            glUniform4f(quad["uColor"], 0f, 0f, 0f, 1f)
+            drawUnit()
+        }
+    }
+
+    /** Subtle glowing placement ring flush against a scanned wall or table while dragging a window onto it. */
+    private fun drawSnapPreview() {
+        val th = UiThemePreset.entries[prefs.uiThemePreset.coerceIn(0, UiThemePreset.entries.lastIndex)]
+        quad.use()
+        glUniform1i(quad["uMode"], Shaders.RING)
+        glUniform1i(quad["uDepthOn"], 0)
+        glUniform1f(quad["uCurve"], 0f)
+        glUniform1f(quad["uCurveW"], 1f)
+        glUniform1f(quad["uBorderWidth"], 0f)
+        glUniform1f(quad["uHover"], 0f)
+        glUniform1f(quad["uParam"], 1f)
+        glUniform1f(quad["uPad"], 0.004f)
+        glUniform1f(quad["uAlpha"], 0.85f)
+        glUniform4f(quad["uColor"], th.r, th.g, th.b, 0.90f)
+        val rSize = if (snapPreviewVert) 0.34f else 0.30f
+        glUniform2f(quad["uSize"], rSize, rSize)
+        glUniform1f(quad["uRadius"], rSize * 0.5f)
+        Matrix.setIdentityM(snapPreviewM, 0)
+        Matrix.translateM(snapPreviewM, 0, snapPreviewPos[0], snapPreviewPos[1], snapPreviewPos[2])
+        if (snapPreviewVert) {
+            Matrix.rotateM(snapPreviewM, 0, deg(atan2(snapPreviewNorm[0], snapPreviewNorm[2])), 0f, 1f, 0f)
+        } else {
+            Matrix.rotateM(snapPreviewM, 0, -90f, 1f, 0f, 0f)
+        }
+        glUniformMatrix4fv(quad["uModel"], 1, false, snapPreviewM, 0)
+        drawUnit()
     }
 
     private fun drawWalls(viewProj: FloatArray) {
@@ -3752,7 +3945,7 @@ class Scene(
         }
     }
 
-    private fun drawElement(panel: Panel, e: Element) {
+    private fun drawElement(panel: Panel, e: Element, allowDepth: Boolean = false) {
         val ownerWin = if (e.window != null) e.window else if (e.mode == Shaders.GLASS || e.mode == Shaders.SHADOW) windows.firstOrNull { it.panel === panel && it.width == e.w && it.height == e.h } else null
         val winOpacity = if (ownerWin != null) ownerWin.opacity else 1f
         val curve = if (ownerWin != null) ownerWin.curve else 0f
@@ -3762,6 +3955,12 @@ class Scene(
         if (program.id != curProgram) {
             program.use()
             curProgram = program.id
+            curDepthOn = -1
+        }
+        val dFlag = if (allowDepth) 1 else 0
+        if (dFlag != curDepthOn) {
+            glUniform1i(program["uDepthOn"], dFlag)
+            curDepthOn = dFlag
         }
         val scale = (1f - e.press * 0.05f) * (1f + e.grow * e.hover)
         val y = e.y + e.rise
@@ -3824,6 +4023,7 @@ class Scene(
             quad.use()
             curProgram = quad.id
         }
+        glUniform1i(quad["uDepthOn"], 0)
         glUniform1f(quad["uPad"], 0.004f)
         glUniform1f(quad["uHover"], 0f)
         glUniform1f(quad["uCurve"], 0f)

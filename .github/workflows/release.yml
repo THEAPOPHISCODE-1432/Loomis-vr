@@ -1,0 +1,90 @@
+name: Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        description: "Green CI run ID to pull APK and Windows artifacts from"
+        required: true
+        type: string
+      tag:
+        description: "Release tag (e.g. v1.4-vision-pro.1)"
+        required: true
+        type: string
+      title:
+        description: "Release title (e.g. Loomis VR v1.4-vision-pro.1)"
+        required: true
+        type: string
+      asset_prefix:
+        description: "Asset version label (e.g. 1.4-vision-pro)"
+        required: true
+        type: string
+      notes:
+        description: "Short release highlights"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    name: Package & publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch CI artifacts and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+          PREFIX: ${{ inputs.asset_prefix }}
+          NOTES: ${{ inputs.notes }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          META=$(gh api "repos/$REPO/actions/runs/$CI_RUN_ID")
+          CONCLUSION=$(echo "$META" | jq -r '.conclusion')
+          HEAD_SHA=$(echo "$META" | jq -r '.head_sha')
+          test "$CONCLUSION" = "success"
+
+          mkdir -p out/apk out/win
+          gh run download "$CI_RUN_ID" -R "$REPO" -n loomis-debug-apk -D out/apk
+          gh run download "$CI_RUN_ID" -R "$REPO" -n loomis-stream-ci-exe -D out/win
+
+          APK_SRC=$(find out/apk -name '*.apk' -print -quit)
+          WIN_SRC=$(find out/win -name '*.exe' -print -quit)
+          APK_NAME="Loomis-${PREFIX}-debug.apk"
+          WIN_NAME="LoomisStream-${PREFIX}-ci.exe"
+          cp "$APK_SRC" "out/$APK_NAME"
+          cp "$WIN_SRC" "out/$WIN_NAME"
+
+          APK_SHA=$(sha256sum "out/$APK_NAME" | awk '{print $1}')
+          WIN_SHA=$(sha256sum "out/$WIN_NAME" | awk '{print $1}')
+
+          {
+            echo "## Loomis VR ${TAG}"
+            echo ""
+            if [ -n "$NOTES" ]; then
+              echo "$NOTES"
+              echo ""
+            fi
+            echo "Built from commit \`$HEAD_SHA\` (CI run \`$CI_RUN_ID\`)."
+            echo ""
+            echo "### Assets & SHA-256"
+            echo "- \`$APK_NAME\`: \`$APK_SHA\`"
+            echo "- \`$WIN_NAME\`: \`$WIN_SHA\`"
+          } > out/notes.md
+
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "out/$APK_NAME" "out/$WIN_NAME" -R "$REPO" --clobber
+            gh release edit "$TAG" -R "$REPO" --title "$TITLE" --notes-file out/notes.md
+          else
+            gh release create "$TAG" "out/$APK_NAME" "out/$WIN_NAME" \
+              -R "$REPO" \
+              --target "$HEAD_SHA" \
+              --title "$TITLE" \
+              --notes-file out/notes.md
+          fi

@@ -473,6 +473,39 @@ class StartActivity : ComponentActivity() {
             addView(divider())
             addView(toggleRow("Scan room on entry", prefs.room) { prefs.room = it })
             addView(divider())
+            addView(toggleRow("Depth occlusion (if ARCore supports)", prefs.realWorldOcclusion) { prefs.realWorldOcclusion = it })
+            addView(divider())
+            addView(toggleRow("Room light matching", prefs.realWorldLightMatch) { prefs.realWorldLightMatch = it })
+            addView(divider())
+            addView(toggleRow("Safety breakthrough near walls", prefs.safetyBreakthrough) { prefs.safetyBreakthrough = it })
+            addView(divider())
+            addView(toggleRow("Surface snap preview", prefs.surfaceSnapPreview) { prefs.surfaceSnapPreview = it })
+            addView(divider())
+            val blendRow = LinearLayout(this@StartActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(8), 0, dp(4))
+            }
+            blendRow.addView(pill("Immersion ${prefs.envImmersionPct}%", Pill.Tinted) {
+                prefs.envImmersionPct = when {
+                    prefs.envImmersionPct >= 100 -> 60
+                    prefs.envImmersionPct >= 60 -> 30
+                    prefs.envImmersionPct >= 30 -> 0
+                    else -> 100
+                }
+                render()
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+            blendRow.addView(pill("Room dim ${prefs.roomDimPct}%", Pill.Tinted) {
+                prefs.roomDimPct = when {
+                    prefs.roomDimPct >= 75 -> 0
+                    prefs.roomDimPct >= 50 -> 75
+                    prefs.roomDimPct >= 25 -> 50
+                    else -> 25
+                }
+                render()
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(blendRow)
+            addView(divider())
             val cat = SpatialStore.loadCatalog(this@StartActivity)
             val vizModes = RoomVisualizerMode.entries
             addView(pill("Visualizer: ${vizModes[prefs.roomVisualizer.coerceIn(0, vizModes.lastIndex)].label}", Pill.Tinted) {

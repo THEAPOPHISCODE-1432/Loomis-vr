@@ -24,11 +24,21 @@ vec2 equirect(vec3 d){ return vec2(atan(d.x, -d.z)/(2.0*PI)+0.5, asin(clamp(d.y,
 precision highp float;
 in vec2 vP; out vec4 o;
 uniform sampler2D uEnv; uniform mat4 uHead; uniform vec4 uTan; uniform float uFade; uniform int uCamera; uniform vec2 uCamTan;
-uniform mat4 uCamRel; uniform float uBrightness; uniform float uYawOffset;
+uniform mat4 uCamRel; uniform float uBrightness; uniform float uYawOffset; uniform float uBlend; uniform int uImmersionMask;
 $EQUIRECT
 void main(){
   vec2 t = mix(uTan.xy, uTan.zw, vP*0.5+0.5);
   float br = max(uBrightness, 0.05);
+  float a = 1.0;
+  if(uImmersionMask==1){
+    float r = length(vP * vec2(0.85, 1.0));
+    float centerOpen = uBlend * 1.85 - 0.45;
+    float mask = 1.0 - smoothstep(centerOpen, centerOpen + 0.45, r);
+    a = clamp(mask * smoothstep(0.0, 0.06, uBlend), 0.0, 1.0);
+    if(a <= 0.002) discard;
+  } else {
+    a = clamp(uBlend, 0.0, 1.0);
+  }
   if(uCamera==1){
     // Plain real-world camera with time warp: the newest frame is drawn from the head pose of the moment it was
     // captured, so the room stays where it is while the camera catches up and nothing slides on its own.
@@ -39,7 +49,7 @@ void main(){
     vec2 e = smoothstep(vec2(0.0), vec2(0.035), uv)*smoothstep(vec2(0.0), vec2(0.035), 1.0-uv);
     float side = smoothstep(0.05, 0.25, -r.z);
     vec3 rgb = textureLod(uEnv, vec2(uv.x,1.0-uv.y), 0.0).rgb;
-    o = vec4(rgb*e.x*e.y*side*uFade*br, 1.0);
+    o = vec4(rgb*e.x*e.y*side*uFade*br, a);
   } else {
     vec3 d = normalize(mat3(uHead)*vec3(t,-1.0));
     if(abs(uYawOffset)>0.001){
@@ -53,7 +63,7 @@ void main(){
       for(float l=4.0;l<11.5;l+=1.5){ vec4 s = textureLod(uEnv, uv, l); c += (1.0-c.a)*s*min(1.0,0.35+s.a); }
       c.rgb = mix(vec3(0.16,0.165,0.18), c.rgb/max(c.a,0.004), smoothstep(0.0,0.05,c.a));
     }
-    o = vec4(c.rgb*uFade*br, 1.0);
+    o = vec4(c.rgb*uFade*br, a);
   }
 }"""
 
@@ -192,7 +202,22 @@ uniform vec4 uColor; uniform vec2 uHit; uniform mat4 uTexM;
 uniform vec4 uBorderColor; uniform float uBorderWidth;
 uniform ${if (external) "samplerExternalOES" else "sampler2D"} uTex;
 uniform sampler2D uEnv; uniform mat4 uHeadInv; uniform int uCamera; uniform vec2 uCamTan;
+uniform vec3 uLightTint; uniform float uLightAmp; uniform float uShadowScale;
+uniform int uDepthOn; uniform sampler2D uDepthTex; uniform vec4 uViewRect;
+uniform vec2 uDepthOrigin; uniform vec2 uDepthX; uniform vec2 uDepthY;
+uniform vec3 uCamFwd; uniform float uDepthMargin;
 $EQUIRECT
+float depthOcc(){
+  if(uDepthOn==0) return 1.0;
+  vec2 vn = vec2((gl_FragCoord.x - uViewRect.x)/max(uViewRect.z, 1.0), 1.0 - (gl_FragCoord.y - uViewRect.y)/max(uViewRect.w, 1.0));
+  vec2 duv = clamp(uDepthOrigin + uDepthX*vn.x + uDepthY*vn.y, 0.0, 1.0);
+  vec2 rg = texture(uDepthTex, duv).rg;
+  float dMm = floor(rg.r * 255.0 + 0.5) + floor(rg.g * 255.0 + 0.5) * 256.0;
+  if(dMm <= 80.0 || dMm >= 6000.0) return 1.0;
+  float virtZ = dot(vW, uCamFwd);
+  if(virtZ <= 0.15) return 1.0;
+  return 1.0 - smoothstep(uDepthMargin, uDepthMargin + 0.14, virtZ - dMm * 0.001);
+}
 float box(vec2 p, vec2 b, float r){ vec2 q=abs(p)-b+r; return length(max(q,0.0))+min(max(q.x,q.y),0.0)-r; }
 vec3 backdrop(vec3 w){
   // Blurred copy of what is behind the glass (room, environment or camera): one lookup in the small mip
@@ -229,7 +254,8 @@ void main(){
   if(uMode==$KEYBAR){ d = min(box(vP,b,min(cr,b.y)), box(vP+vec2(0.0,b.y*0.5),vec2(b.x,b.y*0.5),0.0)); }
   float aa = max(fwidth(d),1e-5); float m = 1.0-smoothstep(-aa,aa*0.2,d);
   vec4 c = uColor;
-  if(uMode==$SHADOW){ float s = 1.0-smoothstep(-uPad*0.5,uPad,d); o = vec4(0.0,0.0,0.0,s*s*uColor.a*uAlpha); return; }
+  float occ = depthOcc();
+  if(uMode==$SHADOW){ float s = 1.0-smoothstep(-uPad*0.5,uPad,d); o = vec4(0.0,0.0,0.0,s*s*uColor.a*uAlpha*max(uShadowScale, 0.5)*occ); return; }
   if(uMode==$RING){
     float r = length(vP); float w = fwidth(r); float R=b.x;
     float ring = smoothstep(R*0.72-w,R*0.72,r)*(1.0-smoothstep(R-w,R,r));
@@ -282,8 +308,10 @@ void main(){
     // Edge light, lit from above: strongest along the top edge, softer along the bottom, faint on the sides.
     float wdt = max(0.0035, aa*1.2); float rim = smoothstep(-wdt,-wdt*0.2,d);
     float nyv = vP.y/b.y;
-    g += rim*(0.085+0.30*nyv*nyv+0.09*smoothstep(0.0,1.0,nyv));
-    g += 0.035*nyv;
+    vec3 lt = max(uLightTint, vec3(0.5)) * clamp(uLightAmp, 0.65, 1.25);
+    g *= mix(vec3(1.0), lt, 0.55);
+    g += rim*lt*(0.085+0.30*nyv*nyv+0.09*smoothstep(0.0,1.0,nyv));
+    g += 0.035*nyv*lt;
     c = vec4(g, 0.94);
   }
   if(uMode==$KEYGLASS){
@@ -346,7 +374,7 @@ void main(){
     c.rgb = mix(c.rgb, uBorderColor.rgb, clamp(border*uBorderColor.a, 0.0, 1.0));
   }
   if(uHover>0.001 && uMode!=$KEYCAP){ float h = length(vP-uHit)/max(0.09, min(b.x,b.y)*1.3); c.rgb += uHover*(0.07+0.20*exp(-h*h))*max(c.a,0.0); if(uMode==$SOLID) c.a=max(c.a,uHover*0.16); }
-  o = vec4(c.rgb, c.a*m*uAlpha);
+  o = vec4(c.rgb, c.a*m*uAlpha*occ);
 }"""
 
     const val LENS_V = """#version 300 es

@@ -85,6 +85,24 @@ class Prefs(context: Context) {
     /** Spatial room visualizer mode: 0=Auto, 1=Off, 2=Planes, 3=Wireframe. */
     var roomVisualizer by int("roomVisualizer", 0, 0..RoomVisualizerMode.entries.lastIndex)
 
+    /** Vision Pro–style real-world spatial controls (hardware-honest defaults). */
+    var envImmersionPct by int("envImmersionPct", 100, 0..100)
+    var roomDimPct by int("roomDimPct", 0, 0..85)
+    var realWorldOcclusion by bool("realWorldOcclusion", true)
+    var realWorldLightMatch by bool("realWorldLightMatch", true)
+    var safetyBreakthrough by bool("safetyBreakthrough", true)
+    var surfaceSnapPreview by bool("surfaceSnapPreview", true)
+
+    fun realWorldConfig(): com.loomis.stream.spatial.RealWorldConfig =
+        com.loomis.stream.spatial.RealWorldConfig(
+            immersionPct = envImmersionPct,
+            roomDimPct = roomDimPct,
+            depthOcclusion = realWorldOcclusion,
+            lightMatching = realWorldLightMatch,
+            safetyBreakthrough = safetyBreakthrough,
+            surfaceSnapPreview = surfaceSnapPreview,
+        ).clamped()
+
     /** Hybrid AI preferences. Cloud API keys are NOT stored here; they live encrypted in AiKeyVault. */
     var aiMode by int("aiMode", 0, 0..2) // 0=Auto, 1=Offline, 2=Cloud
     var aiPrivateMode by bool("aiPrivateMode", false)
